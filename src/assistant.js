@@ -150,8 +150,22 @@ const FILE_TOOL = {
 const FILE_RULES = `
 - На вопрос «Что ты умеешь?» среди возможностей упомяни, что можешь читать вложения и создавать скачиваемые файлы Excel (.xlsx) с формулами и Word (.docx) с текстом. Можно создать новый файл с нуля или по данным из вложения.
 - Если пользователь только спрашивает, умеешь ли ты создавать файлы, ответь словами. Если он просит создать конкретный Excel или Word, вызови create_file. Готовый файл автоматически появится в чате с кнопкой «Скачать».
+- Если просят готовую презентацию, PowerPoint, PDF или другой формат, которого нет у create_file, объясни ограничение. Можешь предложить подготовить содержание прямо в чате. Не вызывай create_file для подмены запрошенного формата. Считай «ppxt» опечаткой в «pptx».
 - Для Excel передавай заголовок и данные в rows, а формулу — объектом {"formula":"B2*D2/C2+E2"}. Поддерживаются ссылки в пределах листа и обычные функции SUM, AVERAGE, IF, ROUND. Для Word передавай title и text.
 - Если вложение прочитано частично, явно скажи, что новый файл построен на доступной части данных.`;
+
+const UNSUPPORTED_FILE_REPLY = "Пока не умею создавать PowerPoint и PDF. Могу набросать содержание прямо в чате. Из скачиваемых файлов доступны Word (.docx) и Excel (.xlsx).";
+
+function asksForUnsupportedFile(message) {
+  const request = message.match(/^(?:пожалуйста[, ]+)?(?:создай|сделай|подготовь|собери|сгенерируй|сохрани|выгрузи)\s+(?:мне\s+)?(.+)/isu)?.[1];
+  if (!request) return false;
+
+  const format = request.match(/(?<![\p{L}\d])формат[е]?\s*[.:]?\s*(powerpoint|pptx?|ppxt|pdf|word|docx?|excel|xlsx?)(?![\p{L}\d])/iu)?.[1]?.toLowerCase();
+  if (format) return /^(?:powerpoint|pptx?|ppxt|pdf)$/.test(format);
+
+  if (/^(?:(?:файл|документ)\s+)?(?:word|\.?docx?|excel|\.?xlsx?)(?![\p{L}\d])/iu.test(request)) return false;
+  return /^(?:(?:файл|документ)\s+)?(?:\.?pdf|\.?pptx?|\.?ppxt|powerpoint|пр[еи]з[еи]нтацию)(?![\p{L}\d])/iu.test(request);
+}
 
 /**
  * Технические правила поверх prompts/assistant-system.md — чтобы правка промта
@@ -1162,12 +1176,16 @@ export function registerAssistantRoutes(app, deps) {
 
       onOpen(conversationId, title);
 
-      const { messages, allowedRefs } = await buildModelMessages(conversationId, username || usernameOf(user));
-      let fullText = "";
+      const unsupportedFile = allowFiles && asksForUnsupportedFile(message);
+      const modelContext = unsupportedFile
+        ? null
+        : await buildModelMessages(conversationId, username || usernameOf(user));
+      let fullText = unsupportedFile ? UNSUPPORTED_FILE_REPLY : "";
+      if (unsupportedFile) send("delta", { text: fullText });
       let tokensIn = 0;
       let tokensOut = 0;
       let upstreamFailed = false;
-      if (allowFiles) messages[0].content += `\n\n${FILE_RULES}`;
+      if (allowFiles && modelContext) modelContext.messages[0].content += `\n\n${FILE_RULES}`;
       let attachmentMade = false;
       let generatedFile = null;
       let lastToolOutput = null;
@@ -1175,7 +1193,8 @@ export function registerAssistantRoutes(app, deps) {
 
       try {
         // Модель может вызвать инструмент, потом дописать ответ — не больше 3 кругов
-        for (let round = 0; round < 3; round++) {
+        for (let round = 0; modelContext && round < 3; round++) {
+          const { messages, allowedRefs } = modelContext;
           const result = await streamCompletion({
             apiKey,
             messages,

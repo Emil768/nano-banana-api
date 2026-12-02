@@ -62,10 +62,15 @@ async function document(text, title) {
 export async function createAssistantFile(args) {
   const { format, rows, sheet_name, text, title } = args || {};
   if (!["xlsx", "docx"].includes(format)) throw new Error("Выбери формат xlsx или docx.");
-  const base = String(args.filename || "").replace(/\.(?:xlsx|docx)$/i, "")
+  const filename = String(args.filename || "").trim();
+  const base = filename.replace(/\.(?:xlsx|docx)$/i, "");
+  if (/\.(?:pptx?|ppxt|pdf)$/i.test(base)) {
+    throw new Error("Создание презентаций и PDF пока недоступно. Могу подготовить содержание в чате.");
+  }
+  const safeName = base
     .replace(/[/\\:*?"<>|\u0000-\u001f\u007f]/g, "_").trim().slice(0, 100);
   const buffer = format === "xlsx"
     ? await spreadsheet(rows, sheet_name)
     : await document(text, typeof title === "string" ? title.slice(0, 200) : "");
-  return { name: `${base || (format === "xlsx" ? "Таблица" : "Документ")}.${format}`, buffer };
+  return { name: `${safeName || (format === "xlsx" ? "Таблица" : "Документ")}.${format}`, buffer };
 }
