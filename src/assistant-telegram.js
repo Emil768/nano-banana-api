@@ -136,7 +136,8 @@ export function registerTelegramRoutes(app, deps) {
     if (state?.block_reason === "hard_cap") return "На сегодня хватит 🙂 Ассистент снова заработает завтра в 00:00 МСК.";
     if (state?.mode === "tier") {
       const at = state.window_resets_at ? `, обновится в ${mskTime(state.window_resets_at)} МСК` : "";
-      return `<b>Лимит исчерпан${at}.</b>\nБольше запросов за 5 часов — в пакетах Мега и Ультра.`;
+      const upgrade = state.tier === "ultra" ? "" : "\nВ старших тарифах лимит больше и обновляется чаще.";
+      return `<b>Лимит исчерпан${at}.</b>${upgrade}`;
     }
     return `<b>Пробный доступ закончился.</b>\nАссистент на ${tierDays} дней открывается в пакетах от 499 ₽. Генерации из пакета не сгорают.`;
   }

@@ -37,11 +37,9 @@ const CFG = {
   // gpt-6-luna в Chat Completions умеет tools только при reasoning_effort=none
   reasoningEffort: str("ASSISTANT_REASONING_EFFORT", "none"),
   outWeight: num("ASSISTANT_OUT_WEIGHT", 5),
-  unitsPerRequest: num("ASSISTANT_UNITS_PER_REQUEST", 5000), // для «~N запросов»
   trialUnits: num("ASSISTANT_TRIAL_UNITS", 100_000),
   tierDays: num("ASSISTANT_TIER_DAYS", 30),
   // Окно лимита уровня (как у Claude): открывается первым запросом, живёт N часов
-  windowHours: num("ASSISTANT_WINDOW_HOURS", 5),
   hardCapUnits: num("ASSISTANT_HARD_CAP_UNITS", 3_000_000),
   dailyBudgetUsd: num("ASSISTANT_DAILY_BUDGET_USD", 1),
   minIntervalMs: num("ASSISTANT_MIN_INTERVAL_MS", 2000),
@@ -58,11 +56,11 @@ const CFG = {
   vision: str("ASSISTANT_VISION", "true") !== "false",
 };
 
-/** Уровни по возрастанию. Лимит — единиц за окно ASSISTANT_WINDOW_HOURS. */
+/** Уровни по возрастанию. У каждого свой лимит и длительность окна. */
 const TIERS = {
-  pro: { rank: 1, label: "Профи", windowUnits: num("ASSISTANT_WINDOW_UNITS_PRO", 75_000) },
-  mega: { rank: 2, label: "Мега", windowUnits: num("ASSISTANT_WINDOW_UNITS_MEGA", 150_000) },
-  ultra: { rank: 3, label: "Ультра", windowUnits: num("ASSISTANT_WINDOW_UNITS_ULTRA", 300_000) },
+  pro: { rank: 1, label: "Профи", windowHours: num("ASSISTANT_WINDOW_HOURS_PRO", 3), windowUnits: num("ASSISTANT_WINDOW_UNITS_PRO", 75_000) },
+  mega: { rank: 2, label: "Мега", windowHours: num("ASSISTANT_WINDOW_HOURS_MEGA", 2), windowUnits: num("ASSISTANT_WINDOW_UNITS_MEGA", 150_000) },
+  ultra: { rank: 3, label: "Ультра", windowHours: num("ASSISTANT_WINDOW_HOURS_ULTRA", 1), windowUnits: num("ASSISTANT_WINDOW_UNITS_ULTRA", 300_000) },
 };
 
 /** Флаг читается на каждом запросе: рубильник без правок кода. */
@@ -232,15 +230,23 @@ export function assistantTierGrant(user, planTier) {
   };
 }
 
-/** Строка про ассистента для карточки пакета. */
-export function assistantPlanText(planTier) {
-  const approx = (units) => Math.round(units / CFG.unitsPerRequest);
-  if (!TIERS[planTier]) {
-    return `ИИ-ассистент — пробный · ~${approx(CFG.trialUnits)} запросов разово`;
+/** Подписи для карточки пакета в порядке показа. */
+export function assistantPlanLines(planTier) {
+  const numbers = new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 });
+  const plan = TIERS[planTier];
+  if (!plan) {
+    return ["Пробный ИИ-ассистент", `${numbers.format(CFG.trialUnits)} единиц разово`];
   }
-  return `ИИ-ассистент на ${CFG.tierDays} дней · ~${approx(
-    TIERS[planTier].windowUnits
-  )} запросов каждые ${CFG.windowHours} часов`;
+  const hours = new Intl.NumberFormat("ru-RU", {
+    style: "unit", unit: "hour", unitDisplay: "long",
+  }).format(plan.windowHours);
+  const multiplier = plan.windowUnits / TIERS.pro.windowUnits;
+  return [
+    `ИИ-ассистент на ${CFG.tierDays} дней`,
+    `${numbers.format(plan.windowUnits)} единиц за окно`,
+    ...(multiplier > 1 ? [`${numbers.format(multiplier)}× лимит «Профи»`] : []),
+    plan.windowHours === 1 ? "Сброс каждый час" : `Сброс каждые ${hours}`,
+  ];
 }
 
 /** Ник для приветствия и промта: username из профиля (как у бота), иначе имя. */
@@ -249,13 +255,12 @@ const usernameOf = (user) =>
     .trim()
     .replace(/^@+/, "");
 
-const windowMs = () => CFG.windowHours * 60 * 60 * 1000;
-
-/** Активное окно юзера: { start, units } или null, если окна нет / истекло. */
-function activeWindow(user, now = Date.now()) {
+/** Активное окно юзера или null, если окна нет либо оно истекло. */
+function activeWindow(user, tier, now = Date.now()) {
   const start = Date.parse(user?.assistant_window_start || "");
-  if (!Number.isFinite(start) || now >= start + windowMs()) return null;
-  return { start, units: Number(user?.assistant_window_units) || 0 };
+  const resetAt = start + TIERS[tier].windowHours * 60 * 60 * 1000;
+  if (!Number.isFinite(resetAt) || now >= resetAt) return null;
+  return { start, resetAt, units: Number(user?.assistant_window_units) || 0 };
 }
 
 /** Расход за сутки МСК — только для скрытого потолка. */
@@ -265,7 +270,7 @@ const dayUnitsOf = (user) =>
 /** Что видит фронт: только проценты, без токенов и единиц. */
 function computeState(user) {
   const tier = activeTier(user);
-  const win = activeWindow(user);
+  const win = tier ? activeWindow(user, tier) : null;
   const limit = tier ? TIERS[tier].windowUnits : CFG.trialUnits;
   const used = tier ? win?.units || 0 : Number(user?.assistant_trial_units_used) || 0;
   const exhausted = used >= limit;
@@ -282,7 +287,7 @@ function computeState(user) {
     tier_until: tier ? user.assistant_tier_until : null,
     percent: Math.min(100, Math.round((used / Math.max(1, limit)) * 100)),
     // Когда лимит окна снова полный. null — окно не открыто, лимит полный.
-    window_resets_at: tier && win ? new Date(win.start + windowMs()).toISOString() : null,
+    window_resets_at: win ? new Date(win.resetAt).toISOString() : null,
     blocked: Boolean(blockReason),
     block_reason: blockReason,
   };
@@ -293,13 +298,13 @@ function computeState(user) {
  * запросом, когда активного нет (startedAt — момент запроса). Пока уровень
  * активен, пробный не тратится.
  */
-function usageUpdateFor(user, mode, units, startedAt) {
+function usageUpdateFor(user, tier, units, startedAt) {
   const update = {
     assistant_day_units: dayUnitsOf(user) + units,
     assistant_day_date: mskToday(),
   };
-  if (mode === "tier") {
-    const win = activeWindow(user, startedAt);
+  if (tier) {
+    const win = activeWindow(user, tier, startedAt);
     update.assistant_window_start = new Date(win ? win.start : startedAt).toISOString();
     update.assistant_window_units = (win?.units || 0) + units;
   } else {
@@ -491,7 +496,8 @@ export function registerAssistantRoutes(app, deps) {
         .map((p) => `- ${p.name} — ${p.price_rub} ₽: ${p.generations} генераций; ${p.assistant_text}.`);
       if (plans.some((p) => p.assistant_tier)) {
         lines.push(
-          `Лимит ассистента в пакетах обновляется через ${CFG.windowHours} часов после первого запроса. ` +
+          "Окно лимита открывается с первого запроса. Длительность окна указана у каждого пакета. " +
+            "Единицы ассистента расходуются на вопросы, ответы и работу с файлами. " +
             `Повторная покупка продлевает ассистента на ${CFG.tierDays} дней от даты покупки, генерации складываются.`
         );
       }
@@ -1332,7 +1338,7 @@ export function registerAssistantRoutes(app, deps) {
 
       // Перечитываем юзера: баланс мог измениться после генерации
       const fresh = (await getUserByChatId(chatId)) || user;
-      const usageUpdate = units > 0 ? usageUpdateFor(fresh, state.mode, units, startedAt) : {};
+      const usageUpdate = units > 0 ? usageUpdateFor(fresh, state.tier, units, startedAt) : {};
       if (units > 0) {
         const { error } = await supabase
           .from(usersTable)

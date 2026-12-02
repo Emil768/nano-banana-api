@@ -9,7 +9,7 @@ import { registerDescribeRoutes } from "./describe.js";
 import {
   registerAssistantRoutes,
   assistantTierGrant,
-  assistantPlanText,
+  assistantPlanLines,
 } from "./assistant.js";
 
 
@@ -679,15 +679,17 @@ async function getPricingPlans(tableName = SUPABASE_PRICES_TABLE) {
 
 function mapPlanForFrontend(plan) {
   const tier = plan?.assistant_tier || null;
+  const assistantLines = assistantPlanLines(tier);
   return {
     id: plan?.[SUPABASE_PRICE_ID_COLUMN],
     name: plan?.[SUPABASE_PRICE_NAME_COLUMN],
     generations: Number(plan?.[SUPABASE_PRICE_GENERATIONS_COLUMN] || 0),
     price_rub: Number(plan?.[SUPABASE_PRICE_AMOUNT_COLUMN] || 0),
     promo_excluded: isPlanPromoExcluded(plan),
-    // Что даёт пакет в ИИ-ассистенте: строка для модалки оплаты
+    // Строки для модалки оплаты и текст для промпта и старых клиентов.
     assistant_tier: tier,
-    assistant_text: assistantPlanText(tier),
+    assistant_lines: assistantLines,
+    assistant_text: assistantLines.join(" · "),
   };
 }
 
