@@ -1,5 +1,5 @@
 // ИИ-ассистент (/assistant): чат с моделью через laozhang (OpenAI-compatible, SSE)
-// и один инструмент generate_image поверх общего пайплайна генерации.
+// Инструменты создают картинки и документы.
 //
 // Юзер видит только процент использования. Внутри — «единицы»:
 //   units = tokens_in + tokens_out * ASSISTANT_OUT_WEIGHT
@@ -9,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createImageStore } from "./assistant-images.js";
+import { createAssistantFile } from "./assistant-create-file.js";
 import { createFileStore } from "./assistant-files.js";
 import { registerTelegramRoutes } from "./assistant-telegram.js";
 
@@ -109,6 +110,49 @@ const TOOLS = [
   },
 ];
 
+const FILE_TOOL = {
+  type: "function",
+  function: {
+    name: "create_file",
+    description: "Создать скачиваемый Excel или Word с нуля или по прочитанным вложениям.",
+    parameters: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: ["xlsx", "docx"] },
+        filename: { type: "string" },
+        sheet_name: { type: "string" },
+        rows: {
+          type: "array",
+          maxItems: 300,
+          items: {
+            type: "array",
+            maxItems: 50,
+            items: {
+              anyOf: [
+                { type: "string" }, { type: "number" }, { type: "boolean" }, { type: "null" },
+                {
+                  type: "object",
+                  properties: { formula: { type: "string" } },
+                  required: ["formula"],
+                },
+              ],
+            },
+          },
+        },
+        title: { type: "string" },
+        text: { type: "string", description: "Текст Word. Новая строка начинает абзац." },
+      },
+      required: ["format", "filename"],
+    },
+  },
+};
+
+const FILE_RULES = `
+- На вопрос «Что ты умеешь?» среди возможностей упомяни, что можешь читать вложения и создавать скачиваемые файлы Excel (.xlsx) с формулами и Word (.docx) с текстом. Можно создать новый файл с нуля или по данным из вложения.
+- Если пользователь только спрашивает, умеешь ли ты создавать файлы, ответь словами. Если он просит создать конкретный Excel или Word, вызови create_file. Готовый файл автоматически появится в чате с кнопкой «Скачать».
+- Для Excel передавай заголовок и данные в rows, а формулу — объектом {"formula":"B2*D2/C2+E2"}. Поддерживаются ссылки в пределах листа и обычные функции SUM, AVERAGE, IF, ROUND. Для Word передавай title и text.
+- Если вложение прочитано частично, явно скажи, что новый файл построен на доступной части данных.`;
+
 /**
  * Технические правила поверх prompts/assistant-system.md — чтобы правка промта
  * не сломала поведение инструмента. Дописываются в конец системного промта.
@@ -126,6 +170,8 @@ const TOOL_RULES = `
 /** Объяснение ошибки за модель, если она промолчала после неудачного generate_image. */
 function toolFallbackText(output) {
   switch (output?.error) {
+    case "file_failed":
+      return `Файл не получилось создать. ${output.message || "Попробуй ещё раз."}`;
     case "insufficient_balance":
       return "Не хватает генераций на балансе, картинку не сделал и ничего не списал. Пополни баланс — и продолжим.";
     case "storage_failed":
@@ -275,7 +321,7 @@ async function spentTodayUsd(supabase) {
  * Один вызов модели со стримом. onText — каждый кусок текста.
  * Возвращает { text, toolCalls, usage, finishReason }.
  */
-async function streamCompletion({ apiKey, messages, signal, onText }) {
+async function streamCompletion({ apiKey, messages, signal, onText, allowFiles = false }) {
   const response = await fetch(CFG.apiUrl, {
     method: "POST",
     signal,
@@ -286,7 +332,7 @@ async function streamCompletion({ apiKey, messages, signal, onText }) {
     body: JSON.stringify({
       model: CFG.model,
       messages,
-      tools: TOOLS,
+      tools: allowFiles ? [...TOOLS, FILE_TOOL] : TOOLS,
       max_completion_tokens: CFG.maxTokens,
       reasoning_effort: CFG.reasoningEffort,
       stream: true,
@@ -531,7 +577,8 @@ export function registerAssistantRoutes(app, deps) {
           });
         }
       } else if (row.role === "assistant") {
-        if (row.content) messages.push({ role: "assistant", content: row.content });
+        const body = [row.content, row.files_text].filter(Boolean).join("\n\n");
+        if (body) messages.push({ role: "assistant", content: body });
       } else if (row.role === "tool") {
         // Восстанавливаем пару «вызов инструмента → результат»
         const callId = `call_${row.id}`;
@@ -893,7 +940,7 @@ export function registerAssistantRoutes(app, deps) {
               aspect_ratio: args.aspect_ratio,
             };
           }
-          if (row.role === "assistant" && !row.content) return null;
+          if (row.role === "assistant" && !row.content && !row.files?.length) return null;
           const paths = row.role === "user" && row.image_url ? images.splitPaths(row.image_url) : [];
           const photos = live(row) ? paths.map((p) => signed.get(p)).filter(Boolean) : [];
           return {
@@ -906,6 +953,9 @@ export function registerAssistantRoutes(app, deps) {
               size: f.size,
               kind: f.kind,
               truncated: f.truncated,
+              ...(row.role === "assistant" && {
+                download_path: row.images_deleted_at ? null : `/api/assistant/messages/${row.id}/file`,
+              }),
             })),
           };
         })
@@ -927,6 +977,48 @@ export function registerAssistantRoutes(app, deps) {
       return res.status(500).json({ error: "Ошибка сервера" });
     }
   });
+
+  /* --- Скачивание файла из ответа ассистента --- */
+  app.get("/api/assistant/messages/:id/file", requireChatId, needDb, async (req, res) => {
+    if (!/^\d+$/.test(req.params.id)) return res.sendStatus(404);
+    try {
+      const { data: row, error } = await supabase
+        .from("assistant_messages")
+        .select("files, assistant_conversations!inner(user_id)")
+        .eq("id", req.params.id)
+        .eq("role", "assistant")
+        .eq("assistant_conversations.user_id", req.chatId)
+        .is("images_deleted_at", null)
+        .maybeSingle();
+      if (error) throw error;
+      const file = row?.files?.[0];
+      if (!file || !images.ownsPath(req.chatId, file.path)) return res.sendStatus(404);
+      const { data, error: downloadError } = await files.download(file.path);
+      if (downloadError || !data) return res.sendStatus(404);
+      res.set("Cache-Control", "private, no-store");
+      res.set("X-Content-Type-Options", "nosniff");
+      return res.attachment(file.name).send(Buffer.from(await data.arrayBuffer()));
+    } catch (error) {
+      console.error("assistant file download error", { code: error?.code });
+      return res.sendStatus(500);
+    }
+  });
+
+  async function runCreateFileTool({ chatId, rawArgs }) {
+    let generated;
+    try {
+      generated = await createAssistantFile(JSON.parse(rawArgs));
+    } catch (error) {
+      return {
+        error: "file_failed",
+        message: error instanceof SyntaxError ? "Не удалось разобрать данные файла." : error.message,
+      };
+    }
+
+    const saved = await files.saveFile(chatId, generated.name, generated.buffer);
+    if (!saved.ok) return { error: "file_failed", message: saved.error };
+    return { ok: true, file: saved.file, fileText: files.blockFor({ ...saved.file, text: saved.text }) };
+  }
 
   /* --- Скрепка: фото юзера в бакет --- */
   app.post("/api/assistant/upload", requireChatId, needDb, async (req, res) => {
@@ -970,13 +1062,13 @@ export function registerAssistantRoutes(app, deps) {
    * Один ход переписки: проверки и лимиты → сообщение юзера → модель (+ generate_image)
    * → учёт единиц. Общий для сайта (SSE) и Telegram-бота (JSON).
    *   hooks.onOpen(conversationId, title) — проверки прошли, начинаем отвечать
-   *   hooks.send(event, data) — события: delta, tool_start, image, tool_error, error, done
+   *   hooks.send(event, data) — события: delta, tool_start, image, file, tool_error, error, done
    *   hooks.signal — отмена (юзер закрыл вкладку)
    * Возвращает { error: { status, body } }, если отказали до начала ответа, иначе { ok: true }.
    */
   async function runChatTurn(
     { chatId, message, imagePaths = [], filePaths = [], conversationId = null, newConversation = null, username = null },
-    { onOpen = () => {}, send = () => {}, signal = null } = {}
+    { onOpen = () => {}, send = () => {}, signal = null, allowFiles = false } = {}
   ) {
     const startedAt = Date.now();
     const reject = (status, body) => ({ error: { status, body } });
@@ -1075,8 +1167,10 @@ export function registerAssistantRoutes(app, deps) {
       let tokensIn = 0;
       let tokensOut = 0;
       let upstreamFailed = false;
-      let imageMade = false;
-      let lastToolOutput = null; // результат последнего generate_image
+      if (allowFiles) messages[0].content += `\n\n${FILE_RULES}`;
+      let attachmentMade = false;
+      let generatedFile = null;
+      let lastToolOutput = null;
       let textAfterTool = ""; // что модель написала после него
 
       try {
@@ -1085,6 +1179,7 @@ export function registerAssistantRoutes(app, deps) {
           const result = await streamCompletion({
             apiKey,
             messages,
+            allowFiles,
             // Таймаут — на каждый вызов модели отдельно: генерация картинки между ними может идти минуты
             signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(CFG.timeoutMs)]),
             onText: (chunk) => send("delta", { text: chunk }),
@@ -1104,7 +1199,7 @@ export function registerAssistantRoutes(app, deps) {
 
           // Модель задала вопрос и тут же полезла генерить — не даём: ждём ответа юзера,
           // иначе спишем генерацию за картинку, которую никто не просил
-          if (result.text.includes("?")) {
+          if (result.toolCalls[0]?.name === "generate_image" && result.text.includes("?")) {
             console.warn("assistant: tool call with a question in the same turn — skipped");
             break;
           }
@@ -1119,13 +1214,21 @@ export function registerAssistantRoutes(app, deps) {
             })),
           });
 
-          // Одна картинка за ход: лишние вызовы отклоняем
+          // Одно вложение за ход: лишние вызовы отклоняем
           for (const [i, call] of result.toolCalls.entries()) {
-            const output =
-              i === 0 && call.name === "generate_image"
-                ? await runGenerateImageTool({ chatId, conversationId, rawArgs: call.arguments, send, allowedRefs })
-                : { error: "one_image_per_turn" };
-            if (output?.ok) imageMade = true;
+            let output = { error: "one_attachment_per_turn" };
+            if (i === 0 && call.name === "generate_image") {
+              output = await runGenerateImageTool({ chatId, conversationId, rawArgs: call.arguments, send, allowedRefs });
+            } else if (i === 0 && allowFiles && call.name === "create_file") {
+              const result = await runCreateFileTool({ chatId, rawArgs: call.arguments });
+              if (result.ok) {
+                generatedFile = result;
+                output = { ok: true };
+              } else {
+                output = result;
+              }
+            }
+            if (output?.ok) attachmentMade = true;
             if (i === 0) {
               lastToolOutput = output;
               textAfterTool = "";
@@ -1136,9 +1239,9 @@ export function registerAssistantRoutes(app, deps) {
               content: JSON.stringify(output),
             });
           }
-          // Картинка готова — модель второй раз не зовём: карточка говорит сама за себя,
+          // Вложение готово — модель второй раз не зовём: карточка говорит сама за себя,
           // токены не тратим. Ошибка — даём модели объяснить юзеру, что случилось.
-          if (imageMade) break;
+          if (attachmentMade) break;
 
           if (fullText && !fullText.endsWith("\n")) {
             fullText += "\n\n";
@@ -1154,7 +1257,7 @@ export function registerAssistantRoutes(app, deps) {
           preview: error?.preview,
         });
         // Картинка уже в чате — упало только продолжение текста, юзера не пугаем
-        if (!imageMade) {
+        if (!attachmentMade) {
           send("error", {
             code: "UPSTREAM",
             message: "Ассистент сейчас не отвечает. Попробуй ещё раз через минуту.",
@@ -1172,7 +1275,7 @@ export function registerAssistantRoutes(app, deps) {
 
       // Ответа нет совсем — убираем вопрос юзера из истории, чтобы модель
       // потом не «доделывала» его в следующем сообщении
-      if (upstreamFailed && !fullText.trim() && !imageMade && userMsg?.id) {
+      if (upstreamFailed && !fullText.trim() && !attachmentMade && userMsg?.id) {
         await supabase.from("assistant_messages").delete().eq("id", userMsg.id);
       }
 
@@ -1180,16 +1283,31 @@ export function registerAssistantRoutes(app, deps) {
       const units = tokensIn + tokensOut * CFG.outWeight;
       const costUsd = (tokensIn * CFG.priceIn) / 1e6 + (tokensOut * CFG.priceOut) / 1e6;
 
-      if (units > 0 || fullText) {
-        await supabase.from("assistant_messages").insert({
+      if (units > 0 || fullText || generatedFile) {
+        const insert = supabase.from("assistant_messages").insert({
           conversation_id: conversationId,
           role: "assistant",
           content: fullText.trim(),
+          ...(generatedFile && { files: [generatedFile.file], files_text: generatedFile.fileText }),
           tokens_in: tokensIn,
           tokens_out: tokensOut,
           units,
           cost_usd: Number(costUsd.toFixed(6)),
         });
+        if (generatedFile) {
+          const { file } = generatedFile;
+          const { data, error } = await insert.select("id").single();
+          if (error) {
+            await files.removePaths([file.path]);
+            console.error("assistant generated file save error", { code: error.code });
+            send("error", { code: "FILE_SAVE", message: "Не удалось сохранить файл в диалоге. Попробуй ещё раз." });
+          } else {
+            const { name, size, kind } = file;
+            send("file", { name, size, kind, download_path: `/api/assistant/messages/${data.id}/file` });
+          }
+        } else {
+          await insert;
+        }
         if (budget.day === mskToday()) budget.spent += costUsd;
       }
 
@@ -1252,6 +1370,7 @@ export function registerAssistantRoutes(app, deps) {
         },
         {
           signal: controller.signal,
+          allowFiles: true,
           send,
           onOpen: (conversationId, title) => {
             res.status(200);

@@ -68,7 +68,7 @@ async function readXlsx(buffer) {
       if (n > MAX_SHEET_ROWS) return;
       const cells = (row.values || []).slice(1).map((v) => {
         if (v == null) return "";
-        if (typeof v === "object") return String(v.text ?? v.result ?? v.richText?.map((r) => r.text).join("") ?? "");
+        if (typeof v === "object") return String(v.text ?? v.result ?? (v.formula ? `=${v.formula}` : undefined) ?? v.richText?.map((r) => r.text).join("") ?? "");
         return String(v);
       });
       lines.push(cells.join(" | "));
@@ -144,10 +144,11 @@ export function createFileStore({ supabase, bucket, maxChars }) {
       await upload(path, buffer, "application/octet-stream");
       await upload(metaPathOf(path), Buffer.from(JSON.stringify({ ...meta, text: read.text })), "application/json");
     } catch (error) {
+      await removePaths([path]);
       console.error("assistant file save error", error);
       return { error: "Не удалось сохранить файл, попробуй ещё раз" };
     }
-    return { ok: true, file: { path, ...meta } };
+    return { ok: true, file: { path, ...meta }, text: read.text };
   }
 
   /** Метаданные + текст ранее загруженного файла. */
@@ -175,5 +176,5 @@ export function createFileStore({ supabase, bucket, maxChars }) {
       f.truncated ? `\n[Прочитана только часть файла: первые ${maxChars} символов из ${f.chars}. Скажи об этом юзеру.]` : ""
     }`;
 
-  return { saveFile, loadFile, removePaths, blockFor };
+  return { saveFile, loadFile, removePaths, blockFor, download: (path) => storage().download(path) };
 }
