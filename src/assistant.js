@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createImageStore } from "./assistant-images.js";
 import { createFileStore } from "./assistant-files.js";
+import { registerTelegramRoutes } from "./assistant-telegram.js";
 
 const SYSTEM_PROMPT_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -47,6 +48,8 @@ const CFG = {
   historyMessages: num("ASSISTANT_HISTORY_MESSAGES", 15),
   timeoutMs: num("ASSISTANT_TIMEOUT_MS", 60_000),
   bucket: str("ASSISTANT_IMAGES_BUCKET", "assistant-images"),
+  // Секрет для запросов от n8n (Telegram-бот): заголовок X-Bot-Secret
+  botSecret: str("ASSISTANT_BOT_SECRET", ""),
   imageTtlDays: num("ASSISTANT_IMAGE_TTL_DAYS", 5), // потом файлы удаляются, текст остаётся
   docMaxChars: num("ASSISTANT_DOC_MAX_CHARS", 20_000), // текста из одного файла в модель
   filesBucket: str("ASSISTANT_FILES_BUCKET", "assistant-files"),
@@ -116,7 +119,8 @@ const TOOL_RULES = `
 - Если в запросе не хватает деталей (что изображено, стиль, формат) — сначала задай уточняющие вопросы и дождись ответа. Не вызывай generate_image в том же ответе, где задаёшь вопрос.
 - Не додумывай запрос за юзера и не генерируй «пример», если он не просил.
 - Картинка показывается юзеру автоматически: не вставляй в текст ссылки, пути и markdown-картинки.
-- Фото юзера и прошлые генерации передавай в reference_images их путями (из пометки о фото или image_path результата). Если файл удалён по сроку — попроси прислать фото заново.
+- reference_images — только фото из текущего сообщения юзера (пометка «[Юзер прикрепил фото: …]») или картинка из твоего прошлого ответа (image_path), если юзер хочет доработать именно её. Других путей нет — не выдумывай.
+- Референс = редактирование: модель меняет само фото, а не «вдохновляется». Передавай его, только если нужно изменить именно это фото (сохранить лицо, позу, композицию). Если просят «в таком же стиле» или «по мотивам» — опиши стиль словами в промте и фото не передавай, иначе выйдет копия.
 - Если generate_image вернул ошибку — коротко и по-человечески объясни, что случилось и что делать дальше.`;
 
 /** Объяснение ошибки за модель, если она промолчала после неудачного generate_image. */
@@ -472,6 +476,22 @@ export function registerAssistantRoutes(app, deps) {
     if (error) throw error;
 
     const rows = (data || []).reverse();
+
+    // Что можно брать в референс: только фото из ТЕКУЩЕГО сообщения и картинки, сгенерированные
+    // в ответ на ПРОШЛОЕ сообщение (чтобы доработать «это»). Старые фото из истории — нет:
+    // иначе модель тянет их в каждую генерацию, и images/edits выдаёт одну и ту же картинку.
+    const userIdx = rows.map((r, i) => (r.role === "user" ? i : -1)).filter((i) => i >= 0);
+    const curUserIdx = userIdx[userIdx.length - 1] ?? -1;
+    const prevUserIdx = userIdx[userIdx.length - 2] ?? -1;
+    const live = (row) => row.image_url && !row.images_deleted_at;
+    const allowedRefs = new Set([
+      ...(curUserIdx >= 0 && live(rows[curUserIdx]) ? images.splitPaths(rows[curUserIdx].image_url) : []),
+      ...rows
+        .slice(prevUserIdx + 1, curUserIdx >= 0 ? curUserIdx : rows.length)
+        .filter((row) => row.role === "tool" && live(row))
+        .map((row) => images.toPath(row.image_url)),
+    ]);
+
     // Модель видит фото юзера. Последнее сообщение с фото — оригинал в высоком качестве
     // (чтобы подробно описать и разглядеть детали), старые — превью 1024px, detail=low.
     const lastPhotoRowId = [...rows]
@@ -496,7 +516,10 @@ export function registerAssistantRoutes(app, deps) {
           });
         } else {
           const paths = images.splitPaths(row.image_url);
-          const text = `${body}\n\n[Юзер прикрепил фото: ${paths.join(" , ")}]`;
+          // Пути (для reference_images) — только у фото текущего сообщения
+          const text = paths.some((p) => allowedRefs.has(p))
+            ? `${body}\n\n[Юзер прикрепил фото: ${paths.join(" , ")}]`
+            : `${body}\n\n[Юзер прикреплял фото раньше — в референс его не передавай, если нужно — попроси прислать заново]`;
           const hi = row.id === lastPhotoRowId;
           const parts = paths
             .map((p) => (hi ? signed.get(p)?.url : signed.get(p)?.preview))
@@ -531,12 +554,14 @@ export function registerAssistantRoutes(app, deps) {
               ? { ok: false }
               : row.images_deleted_at
                 ? { ok: true, image_deleted: true }
-                : { ok: true, image_path: images.toPath(row.image_url) }
+                : allowedRefs.has(images.toPath(row.image_url))
+                  ? { ok: true, image_path: images.toPath(row.image_url) }
+                  : { ok: true } // старая генерация — без пути, в референс не берётся
           ),
         });
       }
     }
-    return messages;
+    return { messages, allowedRefs };
   }
 
   const expiresAtOf = (createdAt) =>
@@ -586,7 +611,8 @@ export function registerAssistantRoutes(app, deps) {
         conversation_id: conversationId,
         role: "tool",
         tool_name: "generate_image",
-        content: JSON.stringify({ prompt, aspect_ratio: aspect }),
+        // refs — чтобы «Ещё вариант» повторил тот же запрос с теми же фото
+        content: JSON.stringify({ prompt, aspect_ratio: aspect, ...(refPaths.length ? { refs: refPaths } : {}) }),
         image_url: imagePath,
         last_viewed_at: now, // показали сразу после генерации
       })
@@ -599,6 +625,7 @@ export function registerAssistantRoutes(app, deps) {
       balance: body.balance,
       image: {
         id: row?.id ?? null,
+        path: imagePath, // боту: отправить файлом в Telegram
         url: signed.url,
         preview_url: signed.preview,
         prompt,
@@ -611,7 +638,7 @@ export function registerAssistantRoutes(app, deps) {
   }
 
   /** generate_image от модели: разбор аргументов → generateAndStore → события в стрим. */
-  async function runGenerateImageTool({ chatId, conversationId, rawArgs, send }) {
+  async function runGenerateImageTool({ chatId, conversationId, rawArgs, send, allowedRefs = new Set() }) {
     let args = {};
     try {
       args = JSON.parse(rawArgs || "{}");
@@ -627,7 +654,7 @@ export function registerAssistantRoutes(app, deps) {
       ...(Array.isArray(args.reference_image_urls) ? args.reference_image_urls : []),
     ]
       .map(images.toPath)
-      .filter((p) => images.ownsPath(chatId, p))
+      .filter((p) => images.ownsPath(chatId, p) && allowedRefs.has(p))
       .slice(0, MAX_IMAGES);
 
     send("tool_start", { prompt, aspect_ratio: aspect });
@@ -675,7 +702,11 @@ export function registerAssistantRoutes(app, deps) {
       if (!prompt) return res.status(400).json({ error: "У картинки нет промта" });
       const aspect = ASPECT_TO_SIZE[args.aspect_ratio] ? args.aspect_ratio : "1:1";
 
-      const result = await generateAndStore({ chatId, conversationId: owned.conv.id, prompt, aspect });
+      // Тот же запрос: промт, формат и те же фото-референсы (если ещё не удалены по сроку)
+      const refPaths = (Array.isArray(args.refs) ? args.refs : [])
+        .filter((p) => typeof p === "string" && images.ownsPath(chatId, p))
+        .slice(0, MAX_IMAGES);
+      const result = await generateAndStore({ chatId, conversationId: owned.conv.id, prompt, aspect, refPaths });
       if (!result.ok) {
         const status = result.error === "insufficient_balance" ? 402 : 502;
         return res.status(status).json({ error: result.message, code: result.error, balance: result.balance });
@@ -935,75 +966,68 @@ export function registerAssistantRoutes(app, deps) {
     }
   });
 
-  /* --- Чат: ответ стримом (SSE) --- */
-  app.post("/api/assistant/chat", requireChatId, needDb, async (req, res) => {
-    const chatId = req.chatId;
+  /**
+   * Один ход переписки: проверки и лимиты → сообщение юзера → модель (+ generate_image)
+   * → учёт единиц. Общий для сайта (SSE) и Telegram-бота (JSON).
+   *   hooks.onOpen(conversationId, title) — проверки прошли, начинаем отвечать
+   *   hooks.send(event, data) — события: delta, tool_start, image, tool_error, error, done
+   *   hooks.signal — отмена (юзер закрыл вкладку)
+   * Возвращает { error: { status, body } }, если отказали до начала ответа, иначе { ok: true }.
+   */
+  async function runChatTurn(
+    { chatId, message, imagePaths = [], filePaths = [], conversationId = null, newConversation = null, username = null },
+    { onOpen = () => {}, send = () => {}, signal = null } = {}
+  ) {
     const startedAt = Date.now();
-    const message = String(req.body?.message || "").trim();
-    const imagePaths = (Array.isArray(req.body?.image_paths) ? req.body.image_paths : [])
-      .filter((p) => typeof p === "string" && p)
-      .map(images.toPath);
-    const filePaths = (Array.isArray(req.body?.file_paths) ? req.body.file_paths : []).filter(
-      (p) => typeof p === "string" && p
-    );
+    const reject = (status, body) => ({ error: { status, body } });
 
-    if (!message) return res.status(400).json({ error: "Пустое сообщение", code: "EMPTY" });
+    if (!message) return reject(400, { error: "Пустое сообщение", code: "EMPTY" });
     if (message.length > CFG.maxMessageChars) {
-      return res.status(400).json({
-        error: `Сообщение длиннее ${CFG.maxMessageChars} символов`,
-        code: "TOO_LONG",
-      });
+      return reject(400, { error: `Сообщение длиннее ${CFG.maxMessageChars} символов`, code: "TOO_LONG" });
     }
     if (imagePaths.length > MAX_IMAGES) {
-      return res.status(400).json({ error: `Не больше ${MAX_IMAGES} фото`, code: "TOO_MANY_IMAGES" });
+      return reject(400, { error: `Не больше ${MAX_IMAGES} фото`, code: "TOO_MANY_IMAGES" });
     }
     if (filePaths.length > MAX_FILES) {
-      return res.status(400).json({ error: `Не больше ${MAX_FILES} файлов`, code: "TOO_MANY_FILES" });
+      return reject(400, { error: `Не больше ${MAX_FILES} файлов`, code: "TOO_MANY_FILES" });
     }
     if ([...imagePaths, ...filePaths].some((p) => !images.ownsPath(chatId, p))) {
-      return res.status(400).json({ error: "Фото не найдено", code: "BAD_IMAGE" });
+      return reject(400, { error: "Фото не найдено", code: "BAD_IMAGE" });
     }
-    if (!apiKey) return res.status(500).json({ error: "LAOZHANG_API_KEY не настроен" });
+    if (!apiKey) return reject(500, { error: "LAOZHANG_API_KEY не настроен" });
 
     if (inFlight.has(chatId)) {
-      return res.status(429).json({ error: "Дождись ответа на прошлое сообщение", code: "BUSY" });
+      return reject(429, { error: "Дождись ответа на прошлое сообщение", code: "BUSY" });
     }
     const last = lastRequestAt.get(chatId) || 0;
     if (Date.now() - last < CFG.minIntervalMs) {
-      return res.status(429).json({ error: "Слишком часто, подожди пару секунд", code: "RATE_LIMIT" });
+      return reject(429, { error: "Слишком часто, подожди пару секунд", code: "RATE_LIMIT" });
     }
     lastRequestAt.set(chatId, Date.now());
     inFlight.add(chatId);
 
-    let streamOpen = false;
-    const send = (event, data) => {
-      if (!streamOpen || res.writableEnded) return;
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
-
     try {
       if ((await spentTodayUsd(supabase)) >= CFG.dailyBudgetUsd) {
-        return res.status(503).json({
+        return reject(503, {
           error: "Ассистент временно недоступен. Генерация на сайте и в боте работает.",
           code: "ASSISTANT_UNAVAILABLE",
         });
       }
 
       const user = await loadUser(chatId);
-      if (!user) return res.status(401).json({ error: "Пользователь не найден" });
+      if (!user) return reject(401, { error: "Пользователь не найден" });
 
       const state = computeState(user);
       if (state.blocked) {
         void logLimitHit(chatId, state.block_reason);
-        return res.status(403).json({
+        return reject(403, {
           error: state.mode === "trial" ? "Пробный доступ закончился" : "Лимит исчерпан",
           code: "LIMIT_REACHED",
           state,
         });
       }
 
-      // Диалог: свой или новый
-      let conversationId = Number(req.body?.conversation_id) || null;
+      // Диалог: свой или новый (newConversation — доп. поля новой строки, напр. source)
       let title = null;
       if (conversationId) {
         const { data: conv, error } = await supabase
@@ -1013,13 +1037,13 @@ export function registerAssistantRoutes(app, deps) {
           .eq("user_id", chatId)
           .maybeSingle();
         if (error) throw error;
-        if (!conv) return res.status(404).json({ error: "Диалог не найден" });
+        if (!conv) return reject(404, { error: "Диалог не найден" });
         title = conv.title;
       } else {
         title = message.slice(0, 40);
         const { data: conv, error } = await supabase
           .from("assistant_conversations")
-          .insert({ user_id: chatId, title })
+          .insert({ user_id: chatId, title, ...(newConversation || {}) })
           .select("id")
           .single();
         if (error) throw error;
@@ -1044,23 +1068,9 @@ export function registerAssistantRoutes(app, deps) {
         .single();
       if (userMsgError) throw userMsgError;
 
-      res.status(200);
-      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-      res.setHeader("Cache-Control", "no-cache, no-transform");
-      res.setHeader("Connection", "keep-alive");
-      res.setHeader("X-Accel-Buffering", "no");
-      res.flushHeaders();
-      streamOpen = true;
-      send("meta", { conversation_id: conversationId, title });
+      onOpen(conversationId, title);
 
-      // Юзер закрыл вкладку — обрываем запрос к модели. Таймаут — на каждый вызов
-      // модели отдельно: генерация картинки между ними может идти минуты.
-      const controller = new AbortController();
-      res.on("close", () => {
-        if (!res.writableFinished) controller.abort();
-      });
-
-      const messages = await buildModelMessages(conversationId, usernameOf(user));
+      const { messages, allowedRefs } = await buildModelMessages(conversationId, username || usernameOf(user));
       let fullText = "";
       let tokensIn = 0;
       let tokensOut = 0;
@@ -1075,7 +1085,8 @@ export function registerAssistantRoutes(app, deps) {
           const result = await streamCompletion({
             apiKey,
             messages,
-            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(CFG.timeoutMs)]),
+            // Таймаут — на каждый вызов модели отдельно: генерация картинки между ними может идти минуты
+            signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(CFG.timeoutMs)]),
             onText: (chunk) => send("delta", { text: chunk }),
           });
 
@@ -1112,7 +1123,7 @@ export function registerAssistantRoutes(app, deps) {
           for (const [i, call] of result.toolCalls.entries()) {
             const output =
               i === 0 && call.name === "generate_image"
-                ? await runGenerateImageTool({ chatId, conversationId, rawArgs: call.arguments, send })
+                ? await runGenerateImageTool({ chatId, conversationId, rawArgs: call.arguments, send, allowedRefs })
                 : { error: "one_image_per_turn" };
             if (output?.ok) imageMade = true;
             if (i === 0) {
@@ -1151,8 +1162,7 @@ export function registerAssistantRoutes(app, deps) {
         }
       }
 
-      // После генерации всегда должен быть ответ текстом. Модель не дописала
-      // (оборвалась, пусто, кончились круги) — пишем сами по результату инструмента.
+      // Генерация упала, а модель промолчала — объясняем сами по результату инструмента
       if (lastToolOutput && !lastToolOutput.ok && !textAfterTool.trim()) {
         const fallback = toolFallbackText(lastToolOutput);
         const glue = fullText && !fullText.endsWith("\n") ? "\n\n" : "";
@@ -1208,6 +1218,54 @@ export function registerAssistantRoutes(app, deps) {
         balance: balanceOf(fresh),
         failed: upstreamFailed,
       });
+      return { ok: true };
+    } finally {
+      inFlight.delete(chatId);
+    }
+  }
+
+  /* --- Чат на сайте: ответ стримом (SSE) --- */
+  app.post("/api/assistant/chat", requireChatId, needDb, async (req, res) => {
+    let streamOpen = false;
+    const send = (event, data) => {
+      if (!streamOpen || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    // Юзер закрыл вкладку — обрываем запрос к модели
+    const controller = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) controller.abort();
+    });
+
+    try {
+      const result = await runChatTurn(
+        {
+          chatId: req.chatId,
+          message: String(req.body?.message || "").trim(),
+          imagePaths: (Array.isArray(req.body?.image_paths) ? req.body.image_paths : [])
+            .filter((p) => typeof p === "string" && p)
+            .map(images.toPath),
+          filePaths: (Array.isArray(req.body?.file_paths) ? req.body.file_paths : []).filter(
+            (p) => typeof p === "string" && p
+          ),
+          conversationId: Number(req.body?.conversation_id) || null,
+        },
+        {
+          signal: controller.signal,
+          send,
+          onOpen: (conversationId, title) => {
+            res.status(200);
+            res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+            res.setHeader("Cache-Control", "no-cache, no-transform");
+            res.setHeader("Connection", "keep-alive");
+            res.setHeader("X-Accel-Buffering", "no");
+            res.flushHeaders();
+            streamOpen = true;
+            send("meta", { conversation_id: conversationId, title });
+          },
+        }
+      );
+      if (result.error) return res.status(result.error.status).json(result.error.body);
       res.end();
     } catch (error) {
       console.error("assistant chat error", error);
@@ -1217,9 +1275,20 @@ export function registerAssistantRoutes(app, deps) {
       } else if (!res.headersSent) {
         res.status(500).json({ error: "Внутренняя ошибка сервера" });
       }
-    } finally {
-      inFlight.delete(chatId);
     }
+  });
+
+  // Отдельный Telegram-бот (n8n): POST /api/assistant/telegram и /telegram/start — в assistant-telegram.js
+  registerTelegramRoutes(app, {
+    supabase,
+    images,
+    files,
+    runChatTurn,
+    loadUser,
+    computeState,
+    usernameOf,
+    botSecret: CFG.botSecret,
+    tierDays: CFG.tierDays,
   });
 }
 

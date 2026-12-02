@@ -164,3 +164,13 @@ Env (в скобках — значение по умолчанию):
 Для теста удобно: `ASSISTANT_TRIAL_UNITS=20000`, `ASSISTANT_WINDOW_HOURS=0.1` (6 минут), лимиты окна по 30000. Рубильник: `ASSISTANT_DAILY_BUDGET_USD=0`.
 
 SSE за Apache: в `ProxyPass /api` добавить `flushpackets=on`, иначе ответ придёт одним куском.
+
+### Telegram-бот (режим «Чат GPT», n8n)
+
+Код — `src/assistant-telegram.js`, ноды для n8n — `../scripts/n8n-chat-gpt.json`, миграция — `sql/assistant-telegram.sql`.
+n8n шлёт сообщение юзера в режиме `select_type = chat` на `POST /api/assistant/telegram` (вход в режим — `/api/assistant/telegram/start`),
+сразу получает 202, а бэк сам отвечает в Telegram через Bot API: «печатает…», текст, картинку, кнопку «Купить генерации» (callback `buy_generation`).
+Лимиты, промт, генерация и история — общие с сайтом; диалоги бота — `assistant_conversations.source = 'telegram'`.
+
+- `ASSISTANT_BOT_SECRET` — секрет, n8n шлёт его в заголовке `X-Bot-Secret` (сгенерировать: `openssl rand -hex 24`)
+- `ASSISTANT_TG_BOT_TOKEN` — токен бота, которым отвечать; пусто — берётся `TELEGRAM_BOT_TOKEN` (должен быть тот же бот, что в n8n)

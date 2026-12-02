@@ -284,21 +284,36 @@ const supabase =
     : null;
 
 app.set("trust proxy", 1);
+app.use((req, res, next) => {
+  const origin = req.get("Origin");
+  if (!origin || ALLOWED_ORIGINS.includes(origin)) return next();
+
+  console.warn("CORS origin rejected", {
+    origin: origin.slice(0, 256),
+    method: req.method,
+    path: req.path,
+    status: 403,
+  });
+  res.vary("Origin");
+  return res.status(403).json({ error: "Origin is not allowed by CORS" });
+});
+app.use(cors({ origin: true, credentials: true }));
 app.use(cookieParser());
 app.use(express.json({ limit: "40mb" }));
 app.use(express.urlencoded({ extended: true }));
-app.use(
-  cors({
-    origin: (origin, callback) => {
-      if (!origin || ALLOWED_ORIGINS.includes(origin)) {
-        callback(null, true);
-        return;
-      }
-      callback(new Error("Origin is not allowed by CORS"));
-    },
-    credentials: true,
-  })
-);
+app.use((error, req, res, next) => {
+  if (error.type !== "request.aborted") return next(error);
+
+  console.warn("Request body aborted", {
+    method: req.method,
+    path: req.path,
+    received_bytes: error.received,
+    expected_bytes: error.expected,
+  });
+  if (!req.destroyed && !res.destroyed && !res.headersSent) {
+    return res.status(400).json({ error: "Request aborted" });
+  }
+});
 
 function signTelegramDataCheck(dataObj, botToken) {
   /** Только поля, которые подписывает Telegram Login Widget. */
@@ -1836,6 +1851,20 @@ const reply = (status, body) => ({ status, body });
  * reqBody — тот же формат, что у POST /api/generate-image. Возвращает { status, body }.
  */
 async function runImageGeneration(chatId, reqBody = {}) {
+  const requestId = crypto.randomUUID();
+  const startedAt = Date.now();
+  const result = await generateImage(chatId, reqBody, requestId);
+  console.info("Image generation completed", {
+    request_id: requestId,
+    status: result.status,
+    code: result.body.code,
+    elapsed_ms: Date.now() - startedAt,
+    fallback_tier: result.body.fallbackTier,
+  });
+  return result;
+}
+
+async function generateImage(chatId, reqBody, requestId) {
   /** Если оплата зарезервирована, но упадём с исключением ниже — вернуть деньги в catch. */
   let pendingRefund = null;
   try {
@@ -1849,9 +1878,7 @@ async function runImageGeneration(chatId, reqBody = {}) {
     }
 
     if (!user) {
-      return res
-        .status(401)
-        .json({ error: "Пользователь не найден в Supabase" });
+      return reply(401, { error: "Пользователь не найден в Supabase" });
     }
 
     const rawBalance = Number(user?.[SUPABASE_BALANCE_COLUMN]);
@@ -2026,7 +2053,15 @@ async function runImageGeneration(chatId, reqBody = {}) {
       message: "Ошибка сервиса",
     };
 
-    const attemptUpstream = async (url, apiKey, attemptIndex, model) => {
+    const providerCode = (raw) => {
+      const code = raw?.error?.code;
+      return typeof code === "number" ||
+        (typeof code === "string" && /^[a-z_]{1,64}$/i.test(code))
+        ? code
+        : undefined;
+    };
+
+    const attemptUpstream = async (url, apiKey, attemptIndex, model, socketTry) => {
       const prompt = extractPromptText(upstreamPayloadBase);
 
       const useEdits = inlineImages.length > 0;
@@ -2036,6 +2071,7 @@ async function runImageGeneration(chatId, reqBody = {}) {
       });
 
       let upstreamResponse;
+      let raw;
       const startedAt = Date.now();
       const controller = new AbortController();
       // Только страница «Убрать фон» (флаг gptOnly от неё) ждёт дольше —
@@ -2100,25 +2136,29 @@ async function runImageGeneration(chatId, reqBody = {}) {
             body: form,
           });
         }
+        raw = await upstreamResponse.json().catch((error) => {
+          if (controller.signal.aborted) throw error;
+          return {};
+        });
       } finally {
         clearTimeout(timeout);
       }
 
-      const raw = await upstreamResponse.json().catch(() => ({}));
-
       if (!upstreamResponse.ok) {
         console.warn("Laozhang upstream non-OK response.", {
+          request_id: requestId,
           attempt: attemptIndex,
+          socketTry,
           model,
           status: upstreamResponse.status,
+          provider_code: providerCode(raw),
           elapsed_ms: Date.now() - startedAt,
-          useEdits,
-          requestUrl: fetchUrl,
-          body_preview: JSON.stringify(raw || {}).slice(0, 900),
+          timeout_ms: timeoutMs,
         });
         lastError = {
           index: attemptIndex,
           status: upstreamResponse.status,
+          code: providerCode(raw),
           message: normalizeUpstreamErrorMessage(raw?.error || raw),
         };
         return false;
@@ -2126,6 +2166,15 @@ async function runImageGeneration(chatId, reqBody = {}) {
 
       const extractedImages = await extractImagesFromRaw(raw);
 
+      console.info("Laozhang upstream response processed", {
+        request_id: requestId,
+        attempt: attemptIndex,
+        socketTry,
+        model,
+        status: upstreamResponse.status,
+        elapsed_ms: Date.now() - startedAt,
+        image_count: extractedImages.length,
+      });
       if (!extractedImages.length) {
         lastError = {
           index: attemptIndex,
@@ -2145,7 +2194,7 @@ async function runImageGeneration(chatId, reqBody = {}) {
       return true;
     };
 
-    const attemptGeminiUpstream = async (url, apiKey, attemptIndex) => {
+    const attemptGeminiUpstream = async (url, apiKey, attemptIndex, socketTry) => {
       const prompt = extractPromptText(upstreamPayloadBase);
       const parts = [];
       const text = typeof prompt === "string" ? prompt.trim() : "";
@@ -2185,6 +2234,7 @@ async function runImageGeneration(chatId, reqBody = {}) {
       });
 
       let upstreamResponse;
+      let raw;
       const startedAt = Date.now();
       const controller = new AbortController();
       const configuredTimeoutMs = Number(process.env.LAOZHANG_TIMEOUT_MS || 180_000);
@@ -2201,23 +2251,29 @@ async function runImageGeneration(chatId, reqBody = {}) {
           headers,
           body: JSON.stringify(jsonBody),
         });
+        raw = await upstreamResponse.json().catch((error) => {
+          if (controller.signal.aborted) throw error;
+          return {};
+        });
       } finally {
         clearTimeout(timeout);
       }
 
-      const raw = await upstreamResponse.json().catch(() => ({}));
-
       if (!upstreamResponse.ok) {
         console.warn("Laozhang Gemini upstream non-OK response.", {
+          request_id: requestId,
           attempt: attemptIndex,
+          socketTry,
+          model: LAOZHANG_GEMINI_MODEL,
           status: upstreamResponse.status,
+          provider_code: providerCode(raw),
           elapsed_ms: Date.now() - startedAt,
-          requestUrl,
-          body_preview: JSON.stringify(raw || {}).slice(0, 900),
+          timeout_ms: timeoutMs,
         });
         lastError = {
           index: attemptIndex,
           status: upstreamResponse.status,
+          code: providerCode(raw),
           message: normalizeUpstreamErrorMessage(
             raw?.error || raw?.message || raw
           ),
@@ -2227,6 +2283,15 @@ async function runImageGeneration(chatId, reqBody = {}) {
 
       const extractedImages = await extractImagesFromRaw(raw);
 
+      console.info("Laozhang Gemini upstream response processed", {
+        request_id: requestId,
+        attempt: attemptIndex,
+        socketTry,
+        model: LAOZHANG_GEMINI_MODEL,
+        status: upstreamResponse.status,
+        elapsed_ms: Date.now() - startedAt,
+        image_count: extractedImages.length,
+      });
       if (!extractedImages.length) {
         lastError = {
           index: attemptIndex,
@@ -2247,11 +2312,6 @@ async function runImageGeneration(chatId, reqBody = {}) {
     };
 
     const runLaozhangAttempt = async (url, apiKey, attemptIndex, model) => {
-      const effectiveUrlForLog =
-        inlineImages.length > 0
-          ? String(url).replace(/\/images\/generations\b/i, "/images/edits")
-          : String(url);
-
       const maxSocketAttempts = 1 + laozhangSocketRetries;
 
       for (let socketTry = 0; socketTry < maxSocketAttempts; socketTry++) {
@@ -2261,14 +2321,15 @@ async function runImageGeneration(chatId, reqBody = {}) {
             setTimeout(r, laozhangSocketRetryDelayMs)
           );
           console.warn("Laozhang socket retry after transient failure.", {
+            request_id: requestId,
+            model,
             attempt: attemptIndex,
             socketTry: socketTry + 1,
-            url: effectiveUrlForLog,
           });
         }
 
         try {
-          const ok = await attemptUpstream(url, apiKey, attemptIndex, model);
+          const ok = await attemptUpstream(url, apiKey, attemptIndex, model, socketTry + 1);
           if (ok) return true;
           return false;
         } catch (error) {
@@ -2281,6 +2342,8 @@ async function runImageGeneration(chatId, reqBody = {}) {
             /other side closed|ECONNRESET|ETIMEDOUT/i.test(causeMsg);
 
           console.error("Laozhang upstream fetch exception.", {
+            request_id: requestId,
+            model,
             attempt: attemptIndex,
             socketTry: socketTry + 1,
             elapsed_ms: Date.now() - startedAt,
@@ -2296,7 +2359,6 @@ async function runImageGeneration(chatId, reqBody = {}) {
                   code: cause?.code,
                 }
               : null,
-            url: effectiveUrlForLog,
             hint:
               netCode === "EPIPE" || netCode === "UND_ERR_SOCKET"
                 ? "Соединение с API оборвалось во время запроса (сеть, таймаут или обрыв на стороне upstream)."
@@ -2323,7 +2385,6 @@ async function runImageGeneration(chatId, reqBody = {}) {
     };
 
     const runGeminiAttempt = async (url, apiKey, attemptIndex) => {
-      const effectiveUrlForLog = String(url);
       const maxSocketAttempts = 1 + laozhangSocketRetries;
 
       for (let socketTry = 0; socketTry < maxSocketAttempts; socketTry++) {
@@ -2333,14 +2394,15 @@ async function runImageGeneration(chatId, reqBody = {}) {
             setTimeout(r, laozhangSocketRetryDelayMs)
           );
           console.warn("Laozhang Gemini socket retry after transient failure.", {
+            request_id: requestId,
+            model: LAOZHANG_GEMINI_MODEL,
             attempt: attemptIndex,
             socketTry: socketTry + 1,
-            url: effectiveUrlForLog,
           });
         }
 
         try {
-          const ok = await attemptGeminiUpstream(url, apiKey, attemptIndex);
+          const ok = await attemptGeminiUpstream(url, apiKey, attemptIndex, socketTry + 1);
           if (ok) return true;
           return false;
         } catch (error) {
@@ -2353,6 +2415,8 @@ async function runImageGeneration(chatId, reqBody = {}) {
             /other side closed|ECONNRESET|ETIMEDOUT/i.test(causeMsg);
 
           console.error("Laozhang Gemini upstream fetch exception.", {
+            request_id: requestId,
+            model: LAOZHANG_GEMINI_MODEL,
             attempt: attemptIndex,
             socketTry: socketTry + 1,
             elapsed_ms: Date.now() - startedAt,
@@ -2368,7 +2432,6 @@ async function runImageGeneration(chatId, reqBody = {}) {
                   code: cause?.code,
                 }
               : null,
-            url: effectiveUrlForLog,
             hint:
               netCode === "EPIPE" || netCode === "UND_ERR_SOCKET"
                 ? "Соединение с API оборвалось во время запроса (сеть, таймаут или обрыв на стороне upstream)."
@@ -2439,11 +2502,14 @@ async function runImageGeneration(chatId, reqBody = {}) {
     const reconnectNotices = [];
     let fallbackTierUsed = 0;
 
+    const safetyCodes = new Set(["image_safety", "moderation_blocked", "content_safety"]);
+
     for (let i = 0; i < tierDefs.length; i++) {
       if (i > 0) {
         const msg = `Переподключаемся x${i + 1}/${cascadeTotal}…`;
         reconnectNotices.push(msg);
         console.warn("Laozhang cascade", {
+          request_id: requestId,
           step: i + 1,
           total: cascadeTotal,
           message: msg,
@@ -2455,6 +2521,7 @@ async function runImageGeneration(chatId, reqBody = {}) {
         fallbackTierUsed = i + 1;
         break;
       }
+      if (safetyCodes.has(lastError.code)) break;
     }
 
     if (!generatedImages.length) {
@@ -2468,6 +2535,7 @@ async function runImageGeneration(chatId, reqBody = {}) {
       generationErrors.push(lastError);
       const msg = String(lastError?.message || "");
       const safetyRejected =
+        safetyCodes.has(lastError.code) ||
         /safety|rejected by the|content policy|moderation|not allowed/i.test(
           msg
         );
@@ -2538,7 +2606,7 @@ async function runImageGeneration(chatId, reqBody = {}) {
         fallbackTierUsed > 1 ? reconnectNotices : [],
     });
   } catch (error) {
-    console.error("generate error", error);
+    console.error("generate error", { request_id: requestId, name: error?.name, code: error?.code });
     if (pendingRefund) {
       try {
         await refundBalance(
