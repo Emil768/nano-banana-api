@@ -142,6 +142,15 @@ export function registerTelegramRoutes(app, deps) {
     return `<b>Пробный доступ закончился.</b>\nАссистент на ${tierDays} дней открывается в пакетах от 499 ₽. Генерации из пакета не сгорают.`;
   }
 
+  function requestLimitText(state, reason) {
+    if (state?.blocked) return limitText(state);
+    const resets = state?.window_resets_at;
+    const next = reason === "hard_cap" ? "Лимит обновится завтра в 00:00 МСК."
+      : reason === "window" && resets ? `Окно лимита обновится в ${mskTime(resets)} МСК.`
+      : reason === "window" ? "Лимит обновится в следующем окне." : "Расширенный лимит открывается в платном пакете.";
+    return `Оставшегося лимита не хватает на этот запрос. ${next} Можно сократить запрос или начать новый чат.`;
+  }
+
   /* --- Диалог бота: последний source=telegram или новый --- */
 
   async function activeConversation(chatId) {
@@ -267,7 +276,14 @@ export function registerTelegramRoutes(app, deps) {
           const jpeg = data.path ? await images.downloadAsJpeg(data.path) : null;
           if (jpeg) out.photo(jpeg.data, "−1 генерация · хранится 5 дней — сохрани, если нужна");
         } else if (event === "tool_error" && data.code === "insufficient_balance") buy = true;
-        else if (event === "error") pending = data.message || "Ассистент сейчас не отвечает. Попробуй ещё раз.";
+        else if (event === "error") {
+          if (data.code === "LIMIT_REACHED") {
+            pending = requestLimitText(data.state, data.limit_reason);
+            buy = data.limit_reason !== "hard_cap" && data.state?.tier !== "ultra";
+          } else {
+            pending = data.message || "Ассистент сейчас не отвечает. Попробуй ещё раз.";
+          }
+        }
         else if (event === "done") finalState = data.state;
       };
 
@@ -292,7 +308,7 @@ export function registerTelegramRoutes(app, deps) {
 
       if (result.error) {
         const b = result.error.body || {};
-        if (b.code === "LIMIT_REACHED") out.text(limitText(b.state), { buy: b.state?.block_reason !== "hard_cap" });
+        if (b.code === "LIMIT_REACHED") out.text(requestLimitText(b.state, b.limit_reason), { buy: b.limit_reason !== "hard_cap" && b.state?.tier !== "ultra" });
         else out.text(esc(b.error || "Не получилось, попробуй ещё раз."));
         return done();
       }

@@ -294,6 +294,19 @@ function computeState(user) {
   };
 }
 
+function remainingBudget(user, state) {
+  const window = state.tier ? activeWindow(user, state.tier) : null;
+  const allowance = state.tier
+    ? TIERS[state.tier].windowUnits - (window?.units || 0)
+    : CFG.trialUnits - (Number(user?.assistant_trial_units_used) || 0);
+  const plan = enforceLimit() ? allowance : Infinity;
+  const daily = CFG.hardCapUnits - dayUnitsOf(user);
+  return {
+    units: Math.max(0, Math.min(plan, daily)),
+    reason: daily <= plan ? "hard_cap" : state.tier ? "window" : "trial",
+  };
+}
+
 /**
  * Поля user_settings после ответа на units единиц. Окно открывается первым
  * запросом, когда активного нет (startedAt — момент запроса). Пока уровень
@@ -341,7 +354,9 @@ async function spentTodayUsd(supabase) {
  * Один вызов модели со стримом. onText — каждый кусок текста.
  * Возвращает { text, toolCalls, usage, finishReason }.
  */
-async function streamCompletion({ apiKey, messages, signal, onText, allowFiles = false }) {
+const toolsFor = (allowFiles) => allowFiles ? [...TOOLS, FILE_TOOL] : TOOLS;
+
+async function streamCompletion({ apiKey, messages, signal, onText, allowFiles = false, maxTokens = CFG.maxTokens }) {
   const response = await fetch(CFG.apiUrl, {
     method: "POST",
     signal,
@@ -352,8 +367,8 @@ async function streamCompletion({ apiKey, messages, signal, onText, allowFiles =
     body: JSON.stringify({
       model: CFG.model,
       messages,
-      tools: allowFiles ? [...TOOLS, FILE_TOOL] : TOOLS,
-      max_completion_tokens: CFG.maxTokens,
+      tools: toolsFor(allowFiles),
+      max_completion_tokens: maxTokens,
       reasoning_effort: CFG.reasoningEffort,
       stream: true,
       stream_options: { include_usage: true },
@@ -426,6 +441,22 @@ async function streamCompletion({ apiKey, messages, signal, onText, allowFiles =
 /** Если провайдер не прислал usage в стриме — грубая оценка по символам. */
 const estimateTokens = (value) =>
   Math.ceil(String(typeof value === "string" ? value : JSON.stringify(value)).length / 3);
+
+// Провайдер не возвращает точный расход до вызова. Для допуска используем
+// консервативную оценку текста, схем инструментов, формата и vision.
+const MIN_COMPLETION_TOKENS = 64;
+function promptTokenBudget(messages, allowFiles) {
+  const imageTokens = messages.reduce((total, { content }) => total +
+    (Array.isArray(content) ? content.reduce((sum, part) => sum + (
+      part.type === "image_url" ? (part.image_url?.detail === "low" ? 2048 : 8192) : 0
+    ), 0) : 0), 0);
+  return Buffer.byteLength(JSON.stringify({ messages, tools: toolsFor(allowFiles) })) + 512 + imageTokens;
+}
+
+function completionTokenBudget(messages, allowFiles, units) {
+  const remaining = units - promptTokenBudget(messages, allowFiles);
+  return Math.min(CFG.maxTokens, Math.floor(remaining / CFG.outWeight));
+}
 
 /* ---------- Роуты ---------- */
 
@@ -1191,6 +1222,7 @@ export function registerAssistantRoutes(app, deps) {
         return reject(403, {
           error: state.mode === "trial" ? "Пробный доступ закончился" : "Лимит исчерпан",
           code: "LIMIT_REACHED",
+          limit_reason: state.block_reason,
           state,
         });
       }
@@ -1220,17 +1252,30 @@ export function registerAssistantRoutes(app, deps) {
           : null,
         files_text: loaded.length ? loaded.map(files.blockFor).join("\n\n") : null,
       };
-      onOpen();
       const unsupportedFile = allowFiles && asksForUnsupportedFile(message);
       const modelContext = unsupportedFile
         ? null
         : await buildModelMessages(conversationId, userMessage, username || usernameOf(user));
+      if (allowFiles && modelContext) modelContext.messages[0].content += `\n\n${FILE_RULES}`;
+      const budgetBefore = remainingBudget(user, state);
+      const limitError = (reason, currentState) => ({
+        code: "LIMIT_REACHED",
+        error: "Оставшегося лимита не хватает на этот запрос.",
+        limit_reason: reason,
+        state: currentState,
+      });
+      const minimum = Math.min(MIN_COMPLETION_TOKENS, CFG.maxTokens);
+      if (modelContext && completionTokenBudget(modelContext.messages, allowFiles, budgetBefore.units) < minimum) {
+        void logLimitHit(chatId, budgetBefore.reason);
+        return reject(403, limitError(budgetBefore.reason, state));
+      }
+      onOpen();
       let fullText = unsupportedFile ? UNSUPPORTED_FILE_REPLY : "";
       if (unsupportedFile) send("delta", { text: fullText });
       let tokensIn = 0;
       let tokensOut = 0;
+      let budgetUsed = 0;
       let upstreamFailed = false;
-      if (allowFiles && modelContext) modelContext.messages[0].content += `\n\n${FILE_RULES}`;
       let attachmentMade = false;
       let generatedFile = null;
       let generatedImage = null;
@@ -1242,10 +1287,20 @@ export function registerAssistantRoutes(app, deps) {
         // Модель может вызвать инструмент, потом дописать ответ — не больше 3 кругов
         for (let round = 0; modelContext && round < 3; round++) {
           const { messages, allowedRefs } = modelContext;
+          const maxTokens = completionTokenBudget(messages, allowFiles,
+            budgetBefore.units - budgetUsed);
+          if (maxTokens < minimum) {
+            void logLimitHit(chatId, budgetBefore.reason);
+            const error = limitError(budgetBefore.reason, state);
+            send("error", { ...error, message: error.error });
+            send("done", { failed: true });
+            return { ok: false };
+          }
           const result = await streamCompletion({
             apiKey,
             messages,
             allowFiles,
+            maxTokens,
             // Таймаут — на каждый вызов модели отдельно: генерация картинки между ними может идти минуты
             signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(CFG.timeoutMs)]),
             onText: (chunk) => send("delta", { text: chunk }),
@@ -1254,11 +1309,15 @@ export function registerAssistantRoutes(app, deps) {
           fullText += result.text;
           textAfterTool += result.text;
           if (result.usage) {
-            tokensIn += Number(result.usage.prompt_tokens) || 0;
-            tokensOut += Number(result.usage.completion_tokens) || 0;
+            const inputTokens = Number(result.usage.prompt_tokens) || 0;
+            const outputTokens = Number(result.usage.completion_tokens) || 0;
+            tokensIn += inputTokens;
+            tokensOut += outputTokens;
+            budgetUsed += inputTokens + outputTokens * CFG.outWeight;
           } else {
             tokensIn += estimateTokens(messages);
             tokensOut += estimateTokens(result.text + result.toolCalls.map((c) => c.arguments).join(""));
+            budgetUsed += promptTokenBudget(messages, allowFiles) + maxTokens * CFG.outWeight;
           }
 
           if (!result.toolCalls.length) break;
@@ -1352,14 +1411,12 @@ export function registerAssistantRoutes(app, deps) {
       const fresh = await getUserByChatId(chatId);
       if (!fresh) return fail("SAVE", "Не удалось проверить баланс и сохранить ответ.");
       const freshState = computeState(fresh);
-      const win = freshState.tier ? activeWindow(fresh, freshState.tier) : null;
-      const available = freshState.tier
-        ? TIERS[freshState.tier].windowUnits - (win?.units || 0)
-        : CFG.trialUnits - (Number(fresh.assistant_trial_units_used) || 0);
-      if (units > 0 && (freshState.blocked || (enforceLimit() && units > available) ||
-        units > CFG.hardCapUnits - dayUnitsOf(fresh))) {
-        void logLimitHit(chatId, freshState.block_reason || (freshState.tier ? "window" : "trial"));
-        send("error", { code: "LIMIT_REACHED", message: "Для этого ответа не хватило лимита. Попробуй более короткий запрос.", state: freshState });
+      const available = remainingBudget(fresh, freshState);
+      if (units > 0 && (freshState.blocked || units > available.units)) {
+        const reason = freshState.block_reason || available.reason;
+        void logLimitHit(chatId, reason);
+        const error = limitError(reason, freshState);
+        send("error", { ...error, message: error.error });
         send("done", { failed: true });
         return { ok: false };
       }
