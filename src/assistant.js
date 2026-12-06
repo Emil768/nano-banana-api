@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 // ИИ-ассистент (/assistant): чат с моделью через laozhang (OpenAI-compatible, SSE)
 // Инструменты создают картинки и документы.
 //
@@ -187,7 +188,7 @@ function toolFallbackText(output) {
     case "insufficient_balance":
       return "Не хватает генераций на балансе, картинку не сделал и ничего не списал. Пополни баланс — и продолжим.";
     case "storage_failed":
-      return "Картинка получилась, но не удалось её сохранить. Генерацию вернул на баланс, попробуй ещё раз.";
+      return "Картинка получилась, но не удалось её сохранить. Генерация не списана, попробуй ещё раз."
     case "GENERATION_SAFETY":
     case "TRANSPARENT_SAFETY":
       return "Модерация нейросети не пропустила этот запрос. Генерация не списана — давай переформулируем.";
@@ -360,10 +361,10 @@ async function streamCompletion({ apiKey, messages, signal, onText, allowFiles =
   });
 
   if (!response.ok || !response.body) {
-    const preview = await response.text().catch(() => "");
+    await response.body?.cancel().catch(() => {});
     const err = new Error(`assistant upstream ${response.status}`);
     err.status = response.status;
-    err.preview = preview.slice(0, 600);
+
     throw err;
   }
 
@@ -373,6 +374,7 @@ async function streamCompletion({ apiKey, messages, signal, onText, allowFiles =
   let text = "";
   let usage = null;
   let finishReason = null;
+  let receivedEnd = false;
   /** @type {{ id: string, name: string, arguments: string }[]} */
   const toolCalls = [];
 
@@ -380,7 +382,8 @@ async function streamCompletion({ apiKey, messages, signal, onText, allowFiles =
     const trimmed = line.trim();
     if (!trimmed.startsWith("data:")) return;
     const data = trimmed.slice(5).trim();
-    if (!data || data === "[DONE]") return;
+    if (data === "[DONE]") receivedEnd = true;
+    if (!data || receivedEnd) return;
     let chunk;
     try {
       chunk = JSON.parse(data);
@@ -413,7 +416,9 @@ async function streamCompletion({ apiKey, messages, signal, onText, allowFiles =
     buffer = lines.pop() ?? "";
     lines.forEach(handleLine);
   }
+  buffer += decoder.decode();
   if (buffer) handleLine(buffer);
+  if (!receivedEnd && !finishReason) throw new Error("Incomplete assistant stream");
 
   return { text, toolCalls: toolCalls.filter(Boolean), usage, finishReason };
 }
@@ -439,7 +444,6 @@ export function registerAssistantRoutes(app, deps) {
     createUserIfMissing,
     autoCreateUser,
     runImageGeneration,
-    refundBalance,
     imageModelName,
     getPricingPlans,
     mapPlanForFrontend,
@@ -530,18 +534,18 @@ export function registerAssistantRoutes(app, deps) {
   }
 
   /** История для модели: системный промт + последние N сообщений диалога. */
-  async function buildModelMessages(conversationId, username = "") {
+  async function buildModelMessages(conversationId, pendingMessage, username = "") {
     const system = await buildSystemPrompt(username);
-    const { data, error } = await supabase
+    const { data, error } = conversationId ? await supabase
       .from("assistant_messages")
       .select("id, role, content, image_url, tool_name, images_deleted_at, files_text")
       .eq("conversation_id", conversationId)
       .order("created_at", { ascending: false })
       .order("id", { ascending: false })
-      .limit(CFG.historyMessages);
+      .limit(Math.max(0, CFG.historyMessages - 1)) : { data: [] };
     if (error) throw error;
 
-    const rows = (data || []).reverse();
+    const rows = [...(data || []).reverse(), pendingMessage];
 
     // Что можно брать в референс: только фото из ТЕКУЩЕГО сообщения и картинки, сгенерированные
     // в ответ на ПРОШЛОЕ сообщение (чтобы доработать «это»). Старые фото из истории — нет:
@@ -638,7 +642,51 @@ export function registerAssistantRoutes(app, deps) {
    * Генерация + сохранение в бакет + строка tool в истории. Общая для инструмента
    * модели и кнопки «Сгенерировать снова». Возвращает { ok, image } или { error, message }.
    */
-  async function generateAndStore({ chatId, conversationId, prompt, aspect, refPaths = [] }) {
+  const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+  async function beginRequest(chatId, requestId = randomUUID()) {
+    const attempt = { p_user: chatId, p_request: requestId, p_attempt: randomUUID() };
+    const { data, error } = await supabase.rpc("assistant_begin_request", attempt);
+    if (error) throw error;
+    if (data.busy || data.replayed) return data;
+    return { attempt, cleanup: [] };
+  }
+
+  async function releaseRequest(job) {
+    if (!job.attempt) return;
+    if (job.committed) return;
+    const { data, error } = await supabase.from("assistant_requests").delete()
+      .eq("user_id", job.attempt.p_user).eq("request_id", job.attempt.p_request)
+      .eq("attempt_id", job.attempt.p_attempt).is("result", null).select("attempt_id");
+    if (error) console.error("assistant request release failed", error.code);
+    if (!job.uncertain || data?.length) {
+      await Promise.allSettled(job.cleanup.map((remove) => remove()));
+    }
+  }
+
+  const usageFields = [
+    "assistant_tier", "assistant_tier_until", "assistant_trial_units_used",
+    "assistant_window_start", "assistant_window_units", "assistant_day_date", "assistant_day_units",
+  ];
+
+  async function finishRequest(job, { conversationId, title, source, messages, imageCost = 0,
+    expected = {}, usage = {}, signal }) {
+    signal?.throwIfAborted();
+    const args = {
+      ...job.attempt, p_users_table: usersTable, p_id_column: idColumn, p_balance_column: balanceColumn,
+      p_expected: expected, p_usage: usage, p_image_cost: imageCost, p_conversation: conversationId,
+      p_title: title, p_source: source || null, p_messages: messages,
+    };
+    job.uncertain = true;
+    let { data, error } = await supabase.rpc("assistant_finish_request", args);
+    if (error) ({ data, error } = await supabase.rpc("assistant_finish_request", args));
+    if (error) throw error;
+    job.uncertain = false;
+    job.committed = !data.error;
+    return data;
+  }
+
+  async function generateAndStore({ chatId, prompt, aspect, refPaths = [], job, signal }) {
     const user = await getUserByChatId(chatId);
     if (balanceOf(user) < 1) {
       return {
@@ -653,59 +701,56 @@ export function registerAssistantRoutes(app, deps) {
     if (refs.length === 1) reqBody.image = refs[0];
     else if (refs.length > 1) reqBody.images = refs;
 
-    const { status, body } = await runImageGeneration(chatId, reqBody);
+    const { status, body } = await runImageGeneration(chatId, reqBody, { deferCharge: true, signal });
+    signal?.throwIfAborted();
     if (status !== 200 || !body?.images?.length) {
       const code = status === 402 ? "insufficient_balance" : body?.code || "generation_failed";
       return { error: code, balance: body?.balance, message: body?.error || "Генерация не удалась, ничего не списано" };
     }
 
     const imagePath = await images.saveImage(chatId, body.images[0].data);
+    if (imagePath) job.cleanup.push(() => images.removePaths([imagePath]));
     const signed = imagePath ? (await images.signPaths([imagePath])).get(imagePath) : null;
-    if (!signed) {
-      // Картинка есть, но сохранить некуда — возвращаем генерацию
-      const refunded = await refundBalance(chatId, balanceColumn, body.charged || 1);
-      return {
-        error: "storage_failed",
-        balance: refunded ?? body.balance,
-        message: "Не удалось сохранить картинку, генерация возвращена",
-      };
-    }
+    if (!signed) return { error: "storage_failed", balance: body.balance, message: "Не удалось сохранить картинку. Генерация не списана." };
 
     const now = new Date().toISOString();
-    const { data: row } = await supabase
-      .from("assistant_messages")
-      .insert({
-        conversation_id: conversationId,
-        role: "tool",
-        tool_name: "generate_image",
-        // refs — чтобы «Ещё вариант» повторил тот же запрос с теми же фото
-        content: JSON.stringify({ prompt, aspect_ratio: aspect, ...(refPaths.length ? { refs: refPaths } : {}) }),
-        image_url: imagePath,
-        last_viewed_at: now, // показали сразу после генерации
-      })
-      .select("id, created_at")
-      .single();
-
     return {
       ok: true,
       imagePath,
-      balance: body.balance,
+      row: {
+        role: "tool", tool_name: "generate_image",
+        content: JSON.stringify({ prompt, aspect_ratio: aspect, ...(refPaths.length ? { refs: refPaths } : {}) }),
+        image_url: imagePath, last_viewed_at: now, result_model: imageModelName(body.fallbackTier),
+      },
       image: {
-        id: row?.id ?? null,
-        path: imagePath, // боту: отправить файлом в Telegram
-        url: signed.url,
-        preview_url: signed.preview,
-        prompt,
-        aspect_ratio: aspect,
-        model: imageModelName(body.fallbackTier),
-        expires_at: expiresAtOf(row?.created_at || now),
-        balance: body.balance,
+        path: imagePath, url: signed.url, preview_url: signed.preview, prompt, aspect_ratio: aspect,
+        model: imageModelName(body.fallbackTier), expires_at: expiresAtOf(now),
       },
     };
   }
 
+  async function saveDirectImage(req, conversationId, options) {
+    if (req.body?.request_id != null && !uuid.test(String(req.body.request_id))) {
+      return { status: 400, error: "invalid_request_id" };
+    }
+    const job = await beginRequest(req.chatId, req.body?.request_id);
+    if (job.busy) return { status: 429, error: "BUSY" };
+    if (job.replayed) return { status: 200, ...job.result, replayed: true };
+    try {
+      const prepared = await generateAndStore({ chatId: req.chatId, job, ...options });
+      if (!prepared.ok) return { ...prepared, status: prepared.error === "insufficient_balance" ? 402 : 502 };
+      const saved = await finishRequest(job, {
+        conversationId, title: "", messages: [prepared.row], imageCost: 1,
+      });
+      if (saved.error) return { ...saved, status: saved.error === "INSUFFICIENT_BALANCE" ? 402 : 409 };
+      return { status: 200, balance: saved.balance, image: { ...prepared.image, id: saved.ids.tool } };
+    } finally {
+      await releaseRequest(job);
+    }
+  }
+
   /** generate_image от модели: разбор аргументов → generateAndStore → события в стрим. */
-  async function runGenerateImageTool({ chatId, conversationId, rawArgs, send, allowedRefs = new Set() }) {
+  async function runGenerateImageTool({ chatId, rawArgs, send, allowedRefs = new Set(), job, signal }) {
     let args = {};
     try {
       args = JSON.parse(rawArgs || "{}");
@@ -725,13 +770,12 @@ export function registerAssistantRoutes(app, deps) {
       .slice(0, MAX_IMAGES);
 
     send("tool_start", { prompt, aspect_ratio: aspect });
-    const result = await generateAndStore({ chatId, conversationId, prompt, aspect, refPaths });
+    const result = await generateAndStore({ chatId, prompt, aspect, refPaths, job, signal });
     if (!result.ok) {
       send("tool_error", { code: result.error, message: result.message, balance: result.balance });
       return { error: result.error, message: result.message };
     }
-    send("image", result.image);
-    return { ok: true, image_path: result.imagePath, balance_left: result.balance };
+    return { ok: true, prepared: result };
   }
 
   /** Сообщение-картинка юзера: { row, conv } или null, если чужое. */
@@ -773,16 +817,8 @@ export function registerAssistantRoutes(app, deps) {
       const refPaths = (Array.isArray(args.refs) ? args.refs : [])
         .filter((p) => typeof p === "string" && images.ownsPath(chatId, p))
         .slice(0, MAX_IMAGES);
-      const result = await generateAndStore({ chatId, conversationId: owned.conv.id, prompt, aspect, refPaths });
-      if (!result.ok) {
-        const status = result.error === "insufficient_balance" ? 402 : 502;
-        return res.status(status).json({ error: result.message, code: result.error, balance: result.balance });
-      }
-      await supabase
-        .from("assistant_conversations")
-        .update({ updated_at: new Date().toISOString() })
-        .eq("id", owned.conv.id);
-      return res.json({ image: result.image, balance: result.balance });
+      const { status, error, message, ...result } = await saveDirectImage(req, owned.conv.id, { prompt, aspect, refPaths });
+      return res.status(status).json(error ? { error: message || "Не удалось сохранить картинку", code: error, balance: result.balance } : result);
     } catch (error) {
       console.error("assistant regenerate error", error);
       return res.status(500).json({ error: "Ошибка сервера" });
@@ -810,16 +846,8 @@ export function registerAssistantRoutes(app, deps) {
         .maybeSingle();
       if (!conv) return res.status(404).json({ error: "Диалог не найден" });
 
-      const result = await generateAndStore({ chatId, conversationId: conv.id, prompt, aspect });
-      if (!result.ok) {
-        const status = result.error === "insufficient_balance" ? 402 : 502;
-        return res.status(status).json({ error: result.message, code: result.error, balance: result.balance });
-      }
-      await supabase
-        .from("assistant_conversations")
-        .update({ updated_at: new Date().toISOString() })
-        .eq("id", conv.id);
-      return res.json({ image: result.image, balance: result.balance });
+      const { status, error, message, ...result } = await saveDirectImage(req, conv.id, { prompt, aspect });
+      return res.status(status).json(error ? { error: message || "Не удалось сохранить картинку", code: error, balance: result.balance } : result);
     } catch (error) {
       console.error("assistant generate error", error);
       return res.status(500).json({ error: "Ошибка сервера" });
@@ -865,18 +893,37 @@ export function registerAssistantRoutes(app, deps) {
   /* --- Список диалогов --- */
   app.get("/api/assistant/conversations", requireChatId, needDb, async (req, res) => {
     try {
-      const { data, error } = await supabase
-        .from("assistant_conversations")
-        .select("id, title, updated_at")
-        .eq("user_id", req.chatId)
-        .order("updated_at", { ascending: false })
-        .limit(50);
+      const q = String(req.query?.q || "").trim().slice(0, 100);
+      const cursor = String(req.query?.before || "");
+      const [before, beforeId] = cursor.split("|");
+      if (cursor && (!Number.isFinite(Date.parse(before)) || !/^\d+$/.test(beforeId || ""))) {
+        return res.status(400).json({ error: "Некорректная страница" });
+      }
+      const { data, error } = await supabase.rpc("assistant_search_conversations", {
+        p_user: req.chatId, p_query: q, p_before: before || null, p_before_id: beforeId || null,
+      });
       if (error) throw error;
-      return res.json({ conversations: data || [] });
+      const conversations = data.slice(0, 30);
+      const last = conversations.at(-1);
+      return res.json({
+        conversations, next_cursor: data.length > 30 ? `${last.updated_at}|${last.id}` : null,
+      });
     } catch (error) {
       console.error("assistant conversations error", error);
       return res.status(500).json({ error: "Ошибка сервера" });
     }
+  });
+
+  app.patch("/api/assistant/conversations/:id", requireChatId, needDb, async (req, res) => {
+    const title = String(req.body?.title || "").trim();
+    if (!/^\d+$/.test(req.params.id) || !title || title.length > 100) {
+      return res.status(400).json({ error: "Название должно содержать от 1 до 100 символов" });
+    }
+    const { data, error } = await supabase.from("assistant_conversations").update({ title })
+      .eq("id", req.params.id).eq("user_id", req.chatId).select("id, title").maybeSingle();
+    if (error) return res.status(500).json({ error: "Не удалось переименовать чат" });
+    if (!data) return res.status(404).json({ error: "Диалог не найден" });
+    return res.json({ conversation: data });
   });
 
   /* --- Удалить переписку: файлы картинок из бакета + диалог (сообщения уйдут каскадом) --- */
@@ -1087,12 +1134,13 @@ export function registerAssistantRoutes(app, deps) {
    * Возвращает { error: { status, body } }, если отказали до начала ответа, иначе { ok: true }.
    */
   async function runChatTurn(
-    { chatId, message, imagePaths = [], filePaths = [], conversationId = null, newConversation = null, username = null },
+    { chatId, message, imagePaths = [], filePaths = [], conversationId = null, newConversation = null, username = null, requestId = randomUUID() },
     { onOpen = () => {}, send = () => {}, signal = null, allowFiles = false } = {}
   ) {
     const startedAt = Date.now();
     const reject = (status, body) => ({ error: { status, body } });
 
+    if (!uuid.test(String(requestId))) return reject(400, { code: "INVALID_REQUEST_ID" });
     if (!message) return reject(400, { error: "Пустое сообщение", code: "EMPTY" });
     if (message.length > CFG.maxMessageChars) {
       return reject(400, { error: `Сообщение длиннее ${CFG.maxMessageChars} символов`, code: "TOO_LONG" });
@@ -1118,7 +1166,15 @@ export function registerAssistantRoutes(app, deps) {
     lastRequestAt.set(chatId, Date.now());
     inFlight.add(chatId);
 
+    let job;
     try {
+      job = await beginRequest(chatId, requestId);
+      if (job.busy) return reject(429, { error: "Дождись ответа на прошлое сообщение", code: "BUSY" });
+      if (job.replayed) {
+        onOpen();
+        send("done", { ...job.result, replayed: true });
+        return { ok: true };
+      }
       if ((await spentTodayUsd(supabase)) >= CFG.dailyBudgetUsd) {
         return reject(503, {
           error: "Ассистент временно недоступен. Генерация на сайте и в боте работает.",
@@ -1153,39 +1209,22 @@ export function registerAssistantRoutes(app, deps) {
         title = conv.title;
       } else {
         title = message.slice(0, 40);
-        const { data: conv, error } = await supabase
-          .from("assistant_conversations")
-          .insert({ user_id: chatId, title, ...(newConversation || {}) })
-          .select("id")
-          .single();
-        if (error) throw error;
-        conversationId = conv.id;
       }
 
-      // Документы: текст уже извлечён при загрузке — берём его и пишем в сообщение
       const loaded = (await Promise.all(filePaths.map(files.loadFile))).filter(Boolean);
-      const { data: userMsg, error: userMsgError } = await supabase
-        .from("assistant_messages")
-        .insert({
-          conversation_id: conversationId,
-          role: "user",
-          content: message,
-          image_url: imagePaths.length ? imagePaths.join("\n") : null,
-          files: loaded.length
-            ? loaded.map(({ path, name, size, kind, truncated, chars }) => ({ path, name, size, kind, truncated, chars }))
-            : null,
-          files_text: loaded.length ? loaded.map(files.blockFor).join("\n\n") : null,
-        })
-        .select("id")
-        .single();
-      if (userMsgError) throw userMsgError;
-
-      onOpen(conversationId, title);
-
+      const userMessage = {
+        id: "pending", role: "user", content: message,
+        image_url: imagePaths.length ? imagePaths.join("\n") : null,
+        files: loaded.length
+          ? loaded.map(({ path, name, size, kind, truncated, chars }) => ({ path, name, size, kind, truncated, chars }))
+          : null,
+        files_text: loaded.length ? loaded.map(files.blockFor).join("\n\n") : null,
+      };
+      onOpen();
       const unsupportedFile = allowFiles && asksForUnsupportedFile(message);
       const modelContext = unsupportedFile
         ? null
-        : await buildModelMessages(conversationId, username || usernameOf(user));
+        : await buildModelMessages(conversationId, userMessage, username || usernameOf(user));
       let fullText = unsupportedFile ? UNSUPPORTED_FILE_REPLY : "";
       if (unsupportedFile) send("delta", { text: fullText });
       let tokensIn = 0;
@@ -1194,6 +1233,8 @@ export function registerAssistantRoutes(app, deps) {
       if (allowFiles && modelContext) modelContext.messages[0].content += `\n\n${FILE_RULES}`;
       let attachmentMade = false;
       let generatedFile = null;
+      let generatedImage = null;
+      let imageFailed = false;
       let lastToolOutput = null;
       let textAfterTool = ""; // что модель написала после него
 
@@ -1243,11 +1284,19 @@ export function registerAssistantRoutes(app, deps) {
           for (const [i, call] of result.toolCalls.entries()) {
             let output = { error: "one_attachment_per_turn" };
             if (i === 0 && call.name === "generate_image") {
-              output = await runGenerateImageTool({ chatId, conversationId, rawArgs: call.arguments, send, allowedRefs });
+              const image = await runGenerateImageTool({ chatId, rawArgs: call.arguments, send, allowedRefs, job, signal });
+              if (image.ok) {
+                generatedImage = image.prepared;
+                output = { ok: true, image_path: generatedImage.imagePath };
+              } else {
+                imageFailed = true;
+                output = image;
+              }
             } else if (i === 0 && allowFiles && call.name === "create_file") {
               const result = await runCreateFileTool({ chatId, rawArgs: call.arguments });
               if (result.ok) {
                 generatedFile = result;
+                job.cleanup.push(() => files.removePaths([result.file.path]));
                 output = { ok: true };
               } else {
                 output = result;
@@ -1275,19 +1324,7 @@ export function registerAssistantRoutes(app, deps) {
         }
       } catch (error) {
         upstreamFailed = true;
-        console.error("assistant upstream error", {
-          name: error?.name,
-          message: error?.message,
-          status: error?.status,
-          preview: error?.preview,
-        });
-        // Картинка уже в чате — упало только продолжение текста, юзера не пугаем
-        if (!attachmentMade) {
-          send("error", {
-            code: "UPSTREAM",
-            message: "Ассистент сейчас не отвечает. Попробуй ещё раз через минуту.",
-          });
-        }
+        console.error("assistant upstream error", { name: error?.name, status: error?.status });
       }
 
       // Генерация упала, а модель промолчала — объясняем сами по результату инструмента
@@ -1298,74 +1335,90 @@ export function registerAssistantRoutes(app, deps) {
         send("delta", { text: glue + fallback });
       }
 
-      // Ответа нет совсем — убираем вопрос юзера из истории, чтобы модель
-      // потом не «доделывала» его в следующем сообщении
-      if (upstreamFailed && !fullText.trim() && !attachmentMade && userMsg?.id) {
-        await supabase.from("assistant_messages").delete().eq("id", userMsg.id);
+      const fail = (code, message) => {
+        send("error", { code, message, image: Boolean(generatedImage) });
+        send("done", { failed: true });
+        return { ok: false };
+      };
+      if (signal?.aborted) return fail("CANCELLED", "Ответ остановлен.");
+      if (upstreamFailed) return fail("UPSTREAM", "Ответ прервался. Попробуй ещё раз.");
+      if (!fullText.trim() && !attachmentMade) return fail("EMPTY_RESPONSE", "Ассистент вернул пустой ответ. Попробуй ещё раз.");
+      if (imageFailed && !generatedImage) {
+        return fail("IMAGE_FAILED", toolFallbackText(lastToolOutput));
       }
 
-      // Учёт: единицы и стоимость, даже если ответ оборвался
       const units = tokensIn + tokensOut * CFG.outWeight;
-      const costUsd = (tokensIn * CFG.priceIn) / 1e6 + (tokensOut * CFG.priceOut) / 1e6;
+      const costUsd = Number(((tokensIn * CFG.priceIn + tokensOut * CFG.priceOut) / 1e6).toFixed(6));
+      const fresh = await getUserByChatId(chatId);
+      if (!fresh) return fail("SAVE", "Не удалось проверить баланс и сохранить ответ.");
+      const freshState = computeState(fresh);
+      const win = freshState.tier ? activeWindow(fresh, freshState.tier) : null;
+      const available = freshState.tier
+        ? TIERS[freshState.tier].windowUnits - (win?.units || 0)
+        : CFG.trialUnits - (Number(fresh.assistant_trial_units_used) || 0);
+      if (units > 0 && (freshState.blocked || (enforceLimit() && units > available) ||
+        units > CFG.hardCapUnits - dayUnitsOf(fresh))) {
+        void logLimitHit(chatId, freshState.block_reason || (freshState.tier ? "window" : "trial"));
+        send("error", { code: "LIMIT_REACHED", message: "Для этого ответа не хватило лимита. Попробуй более короткий запрос.", state: freshState });
+        send("done", { failed: true });
+        return { ok: false };
+      }
 
-      if (units > 0 || fullText || generatedFile) {
-        const insert = supabase.from("assistant_messages").insert({
-          conversation_id: conversationId,
-          role: "assistant",
-          content: fullText.trim(),
-          ...(generatedFile && { files: [generatedFile.file], files_text: generatedFile.fileText }),
-          tokens_in: tokensIn,
-          tokens_out: tokensOut,
-          units,
-          cost_usd: Number(costUsd.toFixed(6)),
+      const usage = units > 0 ? usageUpdateFor(fresh, freshState.tier, units, Date.now()) : {};
+      const responseMessage = {
+        role: "assistant", content: fullText.trim(),
+        result_model: CFG.model, elapsed_ms: Date.now() - startedAt,
+        ...(generatedFile && { files: [generatedFile.file], files_text: generatedFile.fileText }),
+        tokens_in: tokensIn, tokens_out: tokensOut, units, cost_usd: costUsd,
+      };
+      const messages = [userMessage];
+      if (generatedImage) messages.push(generatedImage.row);
+      messages.push(responseMessage);
+
+      let saved;
+      try {
+        saved = await finishRequest(job, {
+          conversationId, title, source: newConversation?.source, messages,
+          imageCost: generatedImage ? 1 : 0,
+          expected: Object.fromEntries(usageFields.map((key) => [key, fresh[key] ?? null])),
+          usage, signal,
         });
-        if (generatedFile) {
-          const { file } = generatedFile;
-          const { data, error } = await insert.select("id").single();
-          if (error) {
-            await files.removePaths([file.path]);
-            console.error("assistant generated file save error", { code: error.code });
-            send("error", { code: "FILE_SAVE", message: "Не удалось сохранить файл в диалоге. Попробуй ещё раз." });
-          } else {
-            const { name, size, kind } = file;
-            send("file", { name, size, kind, download_path: `/api/assistant/messages/${data.id}/file` });
-          }
-        } else {
-          await insert;
-        }
-        if (budget.day === mskToday()) budget.spent += costUsd;
+      } catch (error) {
+        console.error("assistant finish error", error?.code || error?.name);
+        return fail(signal?.aborted ? "CANCELLED" : "SAVE", "Не удалось подтвердить сохранение. Повтори запрос, чтобы проверить результат.");
       }
+      if (saved.error) return fail(saved.error, "Не удалось сохранить ответ. Проверь баланс и попробуй снова.");
 
-      // Перечитываем юзера: баланс мог измениться после генерации
-      const fresh = (await getUserByChatId(chatId)) || user;
-      const usageUpdate = units > 0 ? usageUpdateFor(fresh, state.tier, units, startedAt) : {};
-      if (units > 0) {
-        const { error } = await supabase
-          .from(usersTable)
-          .update(usageUpdate)
-          .eq(idColumn, chatId);
-        if (error) console.error("assistant usage update error", error);
+      if (budget.day === mskToday()) budget.spent += costUsd;
+      send("meta", { conversation_id: saved.conversation_id, title: saved.title });
+      if (generatedImage) send("image", { ...generatedImage.image, id: saved.ids.tool, balance: saved.balance });
+      if (generatedFile) {
+        const { name, size, kind } = generatedFile.file;
+        send("file", { name, size, kind, download_path: `/api/assistant/messages/${saved.ids.assistant}/file` });
       }
-      await supabase
-        .from("assistant_conversations")
-        .update({ updated_at: new Date().toISOString() })
-        .eq("id", conversationId);
-
-      const nextState = computeState({ ...fresh, ...usageUpdate });
-      if (nextState.blocked && !state.blocked) void logLimitHit(chatId, nextState.block_reason);
-
+      const nextState = computeState({ ...fresh, ...usage });
+      if (nextState.blocked && !freshState.blocked) void logLimitHit(chatId, nextState.block_reason);
       send("done", {
-        conversation_id: conversationId,
-        title,
-        state: nextState,
-        balance: balanceOf(fresh),
-        failed: upstreamFailed,
+        ...saved, state: nextState, failed: false, text_saved: Boolean(fullText.trim()),
+        model: CFG.model, elapsed_ms: Date.now() - startedAt,
       });
       return { ok: true };
     } finally {
-      inFlight.delete(chatId);
+      try {
+        if (job) await releaseRequest(job);
+      } catch (error) {
+        console.error("assistant release error", error?.code);
+      } finally {
+        inFlight.delete(chatId);
+      }
     }
   }
+
+  app.post("/api/assistant/requests/:id/cancel", requireChatId, needDb, async (req, res) => {
+    if (!uuid.test(req.params.id)) return res.sendStatus(400);
+    const { error } = await supabase.rpc("assistant_cancel_request", { p_user: req.chatId, p_request: req.params.id });
+    return res.sendStatus(error ? 503 : 204);
+  });
 
   /* --- Чат на сайте: ответ стримом (SSE) --- */
   app.post("/api/assistant/chat", requireChatId, needDb, async (req, res) => {
@@ -1392,12 +1445,13 @@ export function registerAssistantRoutes(app, deps) {
             (p) => typeof p === "string" && p
           ),
           conversationId: Number(req.body?.conversation_id) || null,
+          requestId: req.body?.request_id,
         },
         {
           signal: controller.signal,
           allowFiles: true,
           send,
-          onOpen: (conversationId, title) => {
+          onOpen: () => {
             res.status(200);
             res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
             res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -1405,7 +1459,6 @@ export function registerAssistantRoutes(app, deps) {
             res.setHeader("X-Accel-Buffering", "no");
             res.flushHeaders();
             streamOpen = true;
-            send("meta", { conversation_id: conversationId, title });
           },
         }
       );

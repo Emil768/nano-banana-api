@@ -82,7 +82,12 @@ export function createImageStore({ supabase, bucket, ttlDays, onPurge }) {
           .toBuffer(),
       ]);
       const path = `${encodeURIComponent(chatId)}/${randomUUID()}.webp`;
-      await Promise.all([upload(path, full), upload(previewPathOf(path), preview)]);
+      const uploads = await Promise.allSettled([upload(path, full), upload(previewPathOf(path), preview)]);
+      const failure = uploads.find((result) => result.status === "rejected");
+      if (failure) {
+        await removePaths([path]);
+        throw failure.reason;
+      }
       return path;
     } catch (error) {
       console.error("assistant image save error", error);

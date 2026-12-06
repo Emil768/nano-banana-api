@@ -267,13 +267,14 @@ export function registerTelegramRoutes(app, deps) {
           const jpeg = data.path ? await images.downloadAsJpeg(data.path) : null;
           if (jpeg) out.photo(jpeg.data, "−1 генерация · хранится 5 дней — сохрани, если нужна");
         } else if (event === "tool_error" && data.code === "insufficient_balance") buy = true;
-        else if (event === "error") pending += `\n\n${data.message || "Ассистент сейчас не отвечает. Попробуй ещё раз."}`;
+        else if (event === "error") pending = data.message || "Ассистент сейчас не отвечает. Попробуй ещё раз.";
         else if (event === "done") finalState = data.state;
       };
 
       const result = await runChatTurn(
         {
           chatId,
+          requestId: body.request_id,
           message,
           imagePaths,
           filePaths,

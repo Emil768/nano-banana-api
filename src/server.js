@@ -1965,10 +1965,10 @@ const reply = (status, body) => ({ status, body });
  * Генерация картинок: каскад laozhang + резерв/возврат генераций с баланса.
  * reqBody — тот же формат, что у POST /api/generate-image. Возвращает { status, body }.
  */
-async function runImageGeneration(chatId, reqBody = {}) {
+async function runImageGeneration(chatId, reqBody = {}, options) {
   const requestId = crypto.randomUUID();
   const startedAt = Date.now();
-  const result = await generateImage(chatId, reqBody, requestId);
+  const result = await generateImage(chatId, reqBody, requestId, options);
   console.info("Image generation completed", {
     request_id: requestId,
     status: result.status,
@@ -1979,7 +1979,7 @@ async function runImageGeneration(chatId, reqBody = {}) {
   return result;
 }
 
-async function generateImage(chatId, reqBody, requestId) {
+async function generateImage(chatId, reqBody, requestId, { deferCharge = false, signal } = {}) {
   /** Если оплата зарезервирована, но упадём с исключением ниже — вернуть деньги в catch. */
   let pendingRefund = null;
   try {
@@ -2209,7 +2209,7 @@ async function generateImage(chatId, reqBody, requestId) {
           const jsonBody = buildOpenAiStyleJsonBody(model);
           upstreamResponse = await fetch(fetchUrl, {
             method: "POST",
-            signal: controller.signal,
+            signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
             headers,
             body: JSON.stringify(jsonBody),
           });
@@ -2246,13 +2246,13 @@ async function generateImage(chatId, reqBody, requestId) {
 
           upstreamResponse = await fetch(fetchUrl, {
             method: "POST",
-            signal: controller.signal,
+            signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
             headers: multipartHeaders,
             body: form,
           });
         }
         raw = await upstreamResponse.json().catch((error) => {
-          if (controller.signal.aborted) throw error;
+          if (controller.signal.aborted || signal?.aborted) throw error;
           return {};
         });
       } finally {
@@ -2362,12 +2362,12 @@ async function generateImage(chatId, reqBody, requestId) {
       try {
         upstreamResponse = await fetch(requestUrl, {
           method: "POST",
-          signal: controller.signal,
+          signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
           headers,
           body: JSON.stringify(jsonBody),
         });
         raw = await upstreamResponse.json().catch((error) => {
-          if (controller.signal.aborted) throw error;
+          if (controller.signal.aborted || signal?.aborted) throw error;
           return {};
         });
       } finally {
@@ -2597,7 +2597,8 @@ async function generateImage(chatId, reqBody, requestId) {
         run: () => runGeminiAttempt(geminiFullUrl, LAOZHANG_API_KEY, 3),
       });
     }
-    const reservation = await reserveBalance(
+    signal?.throwIfAborted();
+    const reservation = deferCharge ? { ok: true, balance: currentBalance } : await reserveBalance(
       chatId,
       SUPABASE_BALANCE_COLUMN,
       requestedCount
@@ -2611,7 +2612,7 @@ async function generateImage(chatId, reqBody, requestId) {
       });
     }
     let nextBalance = reservation.balance;
-    pendingRefund = { column: SUPABASE_BALANCE_COLUMN, amount: requestedCount };
+    if (!deferCharge) pendingRefund = { column: SUPABASE_BALANCE_COLUMN, amount: requestedCount };
 
     const cascadeTotal = tierDefs.length;
     const reconnectNotices = [];
@@ -2620,6 +2621,7 @@ async function generateImage(chatId, reqBody, requestId) {
     const safetyCodes = new Set(["image_safety", "moderation_blocked", "content_safety"]);
 
     for (let i = 0; i < tierDefs.length; i++) {
+      signal?.throwIfAborted();
       if (i > 0) {
         const msg = `Переподключаемся x${i + 1}/${cascadeTotal}…`;
         reconnectNotices.push(msg);
@@ -2639,8 +2641,9 @@ async function generateImage(chatId, reqBody, requestId) {
       if (safetyCodes.has(lastError.code)) break;
     }
 
+    signal?.throwIfAborted();
     if (!generatedImages.length) {
-      const refunded = await refundBalance(
+      const refunded = deferCharge ? null : await refundBalance(
         chatId,
         SUPABASE_BALANCE_COLUMN,
         requestedCount
@@ -2693,7 +2696,7 @@ async function generateImage(chatId, reqBody, requestId) {
     const chargedCount = generatedImages.length;
 
     // Зарезервировали requestedCount, но реально сгенерировалось меньше — вернём разницу.
-    if (chargedCount < requestedCount) {
+    if (!deferCharge && chargedCount < requestedCount) {
       const refunded = await refundBalance(
         chatId,
         SUPABASE_BALANCE_COLUMN,

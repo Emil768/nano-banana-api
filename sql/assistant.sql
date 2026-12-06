@@ -62,9 +62,9 @@ create index if not exists assistant_messages_created_idx
 alter table assistant_conversations enable row level security;
 alter table assistant_messages enable row level security;
 
--- 4. Публичный бакет под картинки ассистента (бэк создаст его и сам при первой загрузке).
+-- 4. Приватный бакет для новых установок. Существующий флаг проверяется отдельно.
 insert into storage.buckets (id, name, public)
-values ('assistant-images', 'assistant-images', true)
+values ('assistant-images', 'assistant-images', false)
 on conflict (id) do nothing;
 
 -- 5. Кто упёрся в лимит — для дневной статистики.
