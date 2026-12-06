@@ -7,6 +7,14 @@ import cookieParser from "cookie-parser";
 import { createClient } from "@supabase/supabase-js";
 import { registerDescribeRoutes } from "./describe.js";
 import {
+  PLATEGA_PAYMENTS_TABLE,
+  confirmedPaymentDetails,
+  normalizePaymentId,
+  paymentAttribution,
+  paymentReturnUrl,
+  startPaymentConversions,
+} from "./payment-conversions.js";
+import {
   registerAssistantRoutes,
   assistantTierGrant,
   assistantPlanLines,
@@ -241,7 +249,10 @@ const PAYMENT_PROVIDER_KEY_HEADER = normalizeEnv(
 const PAYMENT_METHOD = Number(process.env.PAYMENT_METHOD || 2);
 const PAYMENT_RETURN_URL =
   normalizeEnv(process.env.PAYMENT_RETURN_URL) || FRONTEND_ORIGIN;
+const PAYMENT_FAILED_RETURN_URL =
+  normalizeEnv(process.env.PAYMENT_FAILED_RETURN_URL) || PAYMENT_RETURN_URL;
 const PAYMENT_CURRENCY = normalizeEnv(process.env.PAYMENT_CURRENCY, "RUB");
+const METRIKA_OFFLINE_TOKEN = normalizeEnv(process.env.METRIKA_OFFLINE_TOKEN);
 const WEBHOOK_SECRET = normalizeEnv(process.env.PAYMENT_WEBHOOK_SECRET);
 const WEBHOOK_SECRET_HEADER = normalizeEnv(
   process.env.PAYMENT_WEBHOOK_SECRET_HEADER,
@@ -794,7 +805,8 @@ async function resolvePromoForSite(code) {
 }
 
 /**
- * Разбор payload платежа: `${chatId}-${planId}` либо `${chatId}-${planId}-p${percent}`
+ * Разбор payload платежа: у новых покупок префикс nb2:<uuid>: перед прежними полями.
+ * Старые покупки содержат `${chatId}-${planId}` либо `${chatId}-${planId}-p${percent}`
  * при оплате с промокодом. Суффикс необязателен — платежи, созданные до промокодов,
  * разбираются по-старому.
  * И user id, и id тарифа в БД — строки (Telegram: цифры, Google: `g…`, тариф: число или uuid).
@@ -802,6 +814,14 @@ async function resolvePromoForSite(code) {
 function parseWebhookPayload(payloadValue) {
   let raw = String(payloadValue || "").trim();
   if (!raw) return null;
+
+  let checkoutReference = null;
+  if (raw.startsWith("nb2:")) {
+    const marker = /^nb2:([^:]+):(.+)$/.exec(raw);
+    checkoutReference = normalizePaymentId(marker?.[1]);
+    if (!checkoutReference) return null;
+    raw = marker[2];
+  }
 
   let discountPercent = 0;
 
@@ -826,6 +846,7 @@ function parseWebhookPayload(payloadValue) {
     chatId,
     planId,
     discountPercent,
+    checkoutReference,
   };
 }
 
@@ -898,6 +919,31 @@ function resolvePaymentUrl(raw) {
     raw?.data?.url ||
     null
   );
+}
+
+function verifyPlategaWebhook(req) {
+  if (WEBHOOK_SECRET && req.get(WEBHOOK_SECRET_HEADER) === WEBHOOK_SECRET) return true;
+  return Boolean(PAYMENT_PROVIDER_MERCHANT_ID && PAYMENT_PROVIDER_SECRET &&
+    req.get("X-MerchantId") === PAYMENT_PROVIDER_MERCHANT_ID &&
+    req.get("X-Secret") === PAYMENT_PROVIDER_SECRET);
+}
+
+async function saveCreatedPayment(raw, chatId, reference, attribution) {
+  const transactionId = normalizePaymentId(raw?.transactionId ?? raw?.data?.transactionId ?? raw?.id);
+  if (!transactionId) return;
+  try {
+    const { error } = await supabase.from(PLATEGA_PAYMENTS_TABLE).upsert({
+      transaction_id: transactionId,
+      chat_id: chatId,
+      return_ref: reference,
+      checkout_verified: true,
+      ...paymentAttribution(attribution),
+    }, { onConflict: "transaction_id", defaultToNull: false })
+      .abortSignal(AbortSignal.timeout(1500));
+    if (error) console.error("Could not save Platega payment context", error.code || "database_error");
+  } catch {
+    console.error("Could not save Platega payment context");
+  }
 }
 
 function resolveChatIdFromRequest(req) {
@@ -1681,6 +1727,7 @@ app.post("/api/payments/create", requireChatId, async (req, res) => {
     const discountPercent =
       promo && !isPlanPromoExcluded(plan) ? Number(promo.percent || 0) : 0;
     const finalAmount = applyPromoDiscount(amount, discountPercent);
+    const reference = crypto.randomUUID();
 
     const payload = discountPercent
       ? `${req.chatId}-${plan[SUPABASE_PRICE_ID_COLUMN]}-p${discountPercent}`
@@ -1694,8 +1741,9 @@ app.post("/api/payments/create", requireChatId, async (req, res) => {
         amount: finalAmount,
         currency: PAYMENT_CURRENCY,
       },
-      return: PAYMENT_RETURN_URL,
-      payload,
+      return: paymentReturnUrl(PAYMENT_RETURN_URL, reference, ALLOWED_ORIGINS),
+      failedUrl: paymentReturnUrl(PAYMENT_FAILED_RETURN_URL, reference, ALLOWED_ORIGINS),
+      payload: `nb2:${reference}:${payload}`,
     };
 
     const providerHeaders = resolvePaymentProviderHeaders();
@@ -1734,6 +1782,8 @@ app.post("/api/payments/create", requireChatId, async (req, res) => {
       });
     }
 
+    await saveCreatedPayment(raw, req.chatId, reference, req.body?.attribution);
+
     return res.json({
       ok: true,
       paymentUrl,
@@ -1749,13 +1799,30 @@ app.post("/api/payments/create", requireChatId, async (req, res) => {
   }
 });
 
-app.post("/api/webhooks/platega", async (req, res) => {
+app.get("/api/payments/status/:reference", requireChatId, async (req, res) => {
+  const reference = normalizePaymentId(req.params.reference);
+  res.set("Cache-Control", "no-store");
+  if (!reference || !supabase) return res.sendStatus(404);
+
   try {
-    if (WEBHOOK_SECRET) {
-      const incomingSecret = String(req.headers[WEBHOOK_SECRET_HEADER] || "");
-      if (incomingSecret !== WEBHOOK_SECRET) {
-        return res.status(401).json({ error: "invalid webhook secret" });
-      }
+    const { data, error } = await supabase.from(PLATEGA_PAYMENTS_TABLE)
+      .select("status")
+      .eq("return_ref", reference)
+      .eq("chat_id", req.chatId)
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return res.sendStatus(404);
+    return res.json({ status: data.status });
+  } catch {
+    return res.sendStatus(503);
+  }
+});
+
+app.post("/api/webhooks/platega", async (req, res) => {
+  const receivedAt = new Date();
+  try {
+    if (!verifyPlategaWebhook(req)) {
+      return res.status(401).json({ error: "invalid webhook secret" });
     }
 
     const body = req.body || {};
@@ -1774,19 +1841,56 @@ app.post("/api/webhooks/platega", async (req, res) => {
       return res.status(400).json({ error: "invalid payload format" });
     }
 
-    const { chatId, planId, discountPercent } = parsed;
+    const { chatId, planId, discountPercent, checkoutReference } = parsed;
+    const transactionId = normalizePaymentId(body.transactionId ?? body.transaction?.id ??
+      body.data?.transactionId ?? body.data?.id ?? body.object?.id ?? body.id);
 
     if (status === "pending") {
       return res.json({ ok: true, pending: true, status });
     }
 
     if (["canceled", "chargebacked"].includes(status)) {
+      if (status === "canceled" && transactionId && supabase) {
+        try {
+          const { error } = await supabase.from(PLATEGA_PAYMENTS_TABLE).update({ status: "canceled" })
+            .eq("transaction_id", transactionId).eq("status", "pending")
+            .is("paid_at", null)
+            .abortSignal(AbortSignal.timeout(1500));
+          if (error) console.error("Could not save Platega cancellation", error.code || "database_error");
+        } catch {
+          console.error("Could not save Platega cancellation");
+        }
+      }
       return res.json({ ok: true, ignored: true, status });
     }
 
     if (status !== "confirmed") {
       return res.json({ ok: true, ignored: true, status });
     }
+
+    if (!transactionId) {
+      return res.status(400).json({ error: "invalid transaction id" });
+    }
+
+    const { amount, currency, paidAt } = confirmedPaymentDetails(body, receivedAt);
+    const { data: disposition, error: recordError } = await supabase.rpc("record_platega_confirmation", {
+      p_transaction_id: transactionId,
+      p_chat_id: chatId,
+      p_checkout_ref: checkoutReference,
+      p_plan_id: planId,
+      p_discount_percent: discountPercent,
+      p_paid_at: paidAt,
+      p_paid_amount: amount,
+      p_paid_currency: currency,
+    });
+    if (recordError) throw recordError;
+    if (disposition === "needs_review") {
+      console.warn("Legacy Platega payment requires reconciliation", { transactionId });
+    }
+    if (disposition === "needs_review" || disposition === "already_credited") {
+      return res.json({ ok: true, status: disposition, payment_id: transactionId });
+    }
+    if (disposition !== "ready") throw new Error("Unrecognized Platega confirmation result");
 
     const user = await getUserByChatId(chatId);
     if (!user) {
@@ -1816,26 +1920,35 @@ app.post("/api/webhooks/platega", async (req, res) => {
       ? currentTotalSum + (Number.isFinite(priceRub) ? priceRub : 0)
       : priceRub;
 
-    const { error: updateError } = await supabase
-      .from(SUPABASE_USERS_TABLE)
-      .update({
-        [SUPABASE_BALANCE_COLUMN]: nextBalance,
-        [SUPABASE_TOTAL_SUM_COLUMN]: nextTotalSum,
-        // Пакет от 499 ₽ открывает ассистента на 30 дней (уровень — колонка в user_price)
-        ...assistantTierGrant(user, plan?.assistant_tier),
-      })
-      .eq(SUPABASE_CHAT_ID_COLUMN, chatId);
+    const changes = {
+      [SUPABASE_BALANCE_COLUMN]: nextBalance,
+      [SUPABASE_TOTAL_SUM_COLUMN]: nextTotalSum,
+      // Пакет от 499 ₽ открывает ассистента на 30 дней (уровень — колонка в user_price)
+      ...assistantTierGrant(user, plan?.assistant_tier),
+    };
 
-    if (updateError) {
-      throw updateError;
+    const { data: creditResult, error: creditError } = await supabase.rpc("credit_platega_payment", {
+      p_transaction_id: transactionId,
+      p_chat_id: chatId,
+      p_users_table: SUPABASE_USERS_TABLE,
+      p_chat_column: SUPABASE_CHAT_ID_COLUMN,
+      p_before: Object.fromEntries(Object.keys(changes).map((key) => [key, user[key] ?? null])),
+      p_after: changes,
+      p_paid_at: paidAt,
+      p_paid_amount: amount,
+      p_paid_currency: currency,
+    });
+    if (creditError) throw creditError;
+    if (creditResult === "needs_review" || creditResult === "already_credited") {
+      return res.json({ ok: true, status: creditResult, payment_id: transactionId });
     }
-
+    if (creditResult !== "credited") throw new Error("Unrecognized Platega credit result");
 
     return res.json({
       ok: true,
       chat_id: chatId,
       plan_id: planId,
-      payment_id: planId,
+      payment_id: transactionId,
       balance: nextBalance,
       total_sum: nextTotalSum,
     });
@@ -2941,6 +3054,7 @@ const server = app.listen(PORT, () => {
   );
 
   console.log(`Backend started on port ${PORT}`);
+  startPaymentConversions({ supabase, token: METRIKA_OFFLINE_TOKEN });
 });
 
 server.on("error", (err) => {
