@@ -595,9 +595,7 @@ export function registerAssistantRoutes(app, deps) {
 
     // Модель видит фото юзера. Последнее сообщение с фото — оригинал в высоком качестве
     // (чтобы подробно описать и разглядеть детали), старые — превью 1024px, detail=low.
-    const lastPhotoRowId = [...rows]
-      .reverse()
-      .find((row) => row.role === "user" && row.image_url && !row.images_deleted_at)?.id;
+    const lastPhotoRow = rows.findLast((row) => row.role === "user" && live(row));
     const livePhotoPaths = rows
       .filter((row) => row.role === "user" && row.image_url && !row.images_deleted_at)
       .flatMap((row) => images.splitPaths(row.image_url));
@@ -621,7 +619,7 @@ export function registerAssistantRoutes(app, deps) {
           const text = paths.some((p) => allowedRefs.has(p))
             ? `${body}\n\n[Юзер прикрепил фото: ${paths.join(" , ")}]`
             : `${body}\n\n[Юзер прикреплял фото раньше — в референс его не передавай, если нужно — попроси прислать заново]`;
-          const hi = row.id === lastPhotoRowId;
+          const hi = row === lastPhotoRow;
           const parts = paths
             .map((p) => (hi ? signed.get(p)?.url : signed.get(p)?.preview))
             .filter(Boolean)
@@ -1245,7 +1243,7 @@ export function registerAssistantRoutes(app, deps) {
 
       const loaded = (await Promise.all(filePaths.map(files.loadFile))).filter(Boolean);
       const userMessage = {
-        id: "pending", role: "user", content: message,
+        role: "user", content: message,
         image_url: imagePaths.length ? imagePaths.join("\n") : null,
         files: loaded.length
           ? loaded.map(({ path, name, size, kind, truncated, chars }) => ({ path, name, size, kind, truncated, chars }))
