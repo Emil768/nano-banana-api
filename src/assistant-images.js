@@ -1,7 +1,7 @@
 // Картинки ИИ-ассистента в Supabase Storage (приватный бакет).
 //
-// - Всё (сгенерированное и загруженное юзером) пережимается в WebP ~85 + превью 1024px.
-// - Файлы: {userId}/{uuid}.webp и {userId}/{uuid}_thumb.webp. В БД — только path оригинала.
+// - Обычные изображения сохраняются в WebP. Прозрачный PNG генерации хранится в исходном формате.
+// - У новых файлов есть WebP-превью. В БД — только path оригинала.
 // - Наружу — только подписанные ссылки (createSignedUrls, 1 час), их делает сервер.
 // - Через ASSISTANT_IMAGE_TTL_DAYS дней файлы удаляются, текст переписки остаётся
 //   (assistant_messages.images_deleted_at).
@@ -23,10 +23,10 @@ const PURGE_BATCH = 200;
 export function createImageStore({ supabase, bucket, ttlDays, onPurge }) {
   const storage = () => supabase.storage.from(bucket);
 
-  /** Превью есть только у новых WebP-файлов; у старых PNG/JPG показываем оригинал. */
+  /** Суффикс _alpha.png отличает новые PNG с превью от старых PNG/JPG. */
   const previewPathOf = (path) =>
-    /\.webp$/i.test(path) && !/_thumb\.webp$/i.test(path)
-      ? path.replace(/\.webp$/i, "_thumb.webp")
+    /(?:\.webp|_alpha\.png)$/i.test(path) && !/_thumb\.webp$/i.test(path)
+      ? path.replace(/(?:\.webp|_alpha\.png)$/i, "_thumb.webp")
       : path;
 
   /** Старые записи хранили полную публичную ссылку — оставляем от неё только path. */
@@ -49,9 +49,9 @@ export function createImageStore({ supabase, bucket, ttlDays, onPurge }) {
       .map(toPath)
       .filter(Boolean);
 
-  async function upload(path, buffer) {
+  async function upload(path, buffer, contentType = "image/webp") {
     const put = () =>
-      storage().upload(path, buffer, { contentType: "image/webp", upsert: false });
+      storage().upload(path, buffer, { contentType, upsert: false });
     let { error } = await put();
     // Бакета ещё нет — создаём приватный и пробуем снова
     if (error && /bucket not found/i.test(String(error.message))) {
@@ -62,17 +62,19 @@ export function createImageStore({ supabase, bucket, ttlDays, onPurge }) {
     if (error) throw error;
   }
 
-  /** Любая картинка (base64 или Buffer) → WebP + превью в бакет. Возвращает path или null. */
-  async function saveImage(chatId, input) {
+  /** Исходник и WebP-превью в приватный бакет. */
+  async function saveImage(chatId, input, { transparent = false, size } = {}) {
     try {
       const source = Buffer.isBuffer(input)
         ? input
         : Buffer.from(String(input || "").replace(/^data:.*?;base64,/i, ""), "base64");
       const image = sharp(source, { failOn: "none" }).rotate(); // rotate — по EXIF телефона
+      // 2K при широком или вертикальном кадре имеет длинную сторону больше 2048 px.
+      const maxSide = size === "2K" ? 3072 : MAX_SIDE;
       const [full, preview] = await Promise.all([
-        image
+        transparent ? source : image
           .clone()
-          .resize(MAX_SIDE, MAX_SIDE, { fit: "inside", withoutEnlargement: true })
+          .resize(maxSide, maxSide, { fit: "inside", withoutEnlargement: true })
           .webp({ quality: 85 })
           .toBuffer(),
         image
@@ -81,8 +83,11 @@ export function createImageStore({ supabase, bucket, ttlDays, onPurge }) {
           .webp({ quality: 80 })
           .toBuffer(),
       ]);
-      const path = `${encodeURIComponent(chatId)}/${randomUUID()}.webp`;
-      const uploads = await Promise.allSettled([upload(path, full), upload(previewPathOf(path), preview)]);
+      const path = `${encodeURIComponent(chatId)}/${randomUUID()}${transparent ? "_alpha.png" : ".webp"}`;
+      const uploads = await Promise.allSettled([
+        upload(path, full, transparent ? "image/png" : "image/webp"),
+        upload(previewPathOf(path), preview),
+      ]);
       const failure = uploads.find((result) => result.status === "rejected");
       if (failure) {
         await removePaths([path]);
@@ -120,13 +125,13 @@ export function createImageStore({ supabase, bucket, ttlDays, onPurge }) {
   }
 
   /** Фото юзера → JPEG base64 для пайплайна генерации (его все модели каскада понимают). */
-  async function downloadAsJpeg(path) {
+  async function downloadReference(path, { keepAlpha = false } = {}) {
     const { data, error } = await storage().download(path);
     if (error || !data) return null;
-    const jpeg = await sharp(Buffer.from(await data.arrayBuffer()), { failOn: "none" })
-      .jpeg({ quality: 90 })
-      .toBuffer();
-    return { data: jpeg.toString("base64"), mimeType: "image/jpeg" };
+    const image = sharp(Buffer.from(await data.arrayBuffer()), { failOn: "none" });
+    const png = keepAlpha && (await image.metadata()).hasAlpha;
+    const output = await (png ? image.png() : image.jpeg({ quality: 90 })).toBuffer();
+    return { data: output.toString("base64"), mimeType: png ? "image/png" : "image/jpeg" };
   }
 
   /** Удаление файлов старше ttlDays. Текст и промты в БД остаются. */
@@ -188,7 +193,8 @@ export function createImageStore({ supabase, bucket, ttlDays, onPurge }) {
   return {
     saveImage,
     signPaths,
-    downloadAsJpeg,
+    downloadAsJpeg: path => downloadReference(path),
+    downloadReference,
     previewPathOf,
     toPath,
     ownsPath,

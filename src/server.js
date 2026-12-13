@@ -5,7 +5,10 @@ import express from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
 import { createClient } from "@supabase/supabase-js";
+import sharp from "sharp";
 import { registerDescribeRoutes } from "./describe.js";
+import { registerSiteImageRequests } from "./site-image-requests.js";
+import { NANO_BANANA_21, NANO_BANANA_3 } from "./assistant-image-options.js";
 import {
   PLATEGA_PAYMENTS_TABLE,
   confirmedPaymentDetails,
@@ -207,6 +210,7 @@ const LAOZHANG_GEMINI_MODEL = normalizeEnv(
   process.env.LAOZHANG_GEMINI_MODEL,
   "/v1beta/models/gemini-nano-banana-2.1:generateContent"
 );
+const nanoBananaUrl = model => `https://api.laozhang.ai/v1beta/models/${model}:generateContent`;
 
 function resolveLaozhangAbsoluteUrl(host, pathOrFullUrl) {
   const raw = normalizeEnv(pathOrFullUrl);
@@ -1741,8 +1745,8 @@ app.post("/api/payments/create", requireChatId, async (req, res) => {
         amount: finalAmount,
         currency: PAYMENT_CURRENCY,
       },
-      return: paymentReturnUrl(PAYMENT_RETURN_URL, reference, ALLOWED_ORIGINS),
-      failedUrl: paymentReturnUrl(PAYMENT_FAILED_RETURN_URL, reference, ALLOWED_ORIGINS),
+      return: paymentReturnUrl(PAYMENT_RETURN_URL, reference, ALLOWED_ORIGINS, req.body?.returnPath),
+      failedUrl: paymentReturnUrl(PAYMENT_FAILED_RETURN_URL, reference, ALLOWED_ORIGINS, req.body?.returnPath),
       payload: `nb2:${reference}:${payload}`,
     };
 
@@ -1787,6 +1791,7 @@ app.post("/api/payments/create", requireChatId, async (req, res) => {
     return res.json({
       ok: true,
       paymentUrl,
+      paymentRef: reference,
       raw,
       amount: finalAmount,
       basePrice: amount,
@@ -1966,7 +1971,7 @@ const reply = (status, body) => ({ status, body });
  * reqBody — тот же формат, что у POST /api/generate-image. Возвращает { status, body }.
  */
 async function runImageGeneration(chatId, reqBody = {}, options) {
-  const requestId = crypto.randomUUID();
+  const requestId = options?.requestId ?? crypto.randomUUID();
   const startedAt = Date.now();
   const result = await generateImage(chatId, reqBody, requestId, options);
   console.info("Image generation completed", {
@@ -1975,11 +1980,12 @@ async function runImageGeneration(chatId, reqBody = {}, options) {
     code: result.body.code,
     elapsed_ms: Date.now() - startedAt,
     fallback_tier: result.body.fallbackTier,
+    model: result.body.imageModel,
   });
   return result;
 }
 
-async function generateImage(chatId, reqBody, requestId, { deferCharge = false, signal } = {}) {
+async function generateImage(chatId, reqBody, requestId, { deferCharge = false, signal, imageOptions } = {}) {
   /** Если оплата зарезервирована, но упадём с исключением ниже — вернуть деньги в catch. */
   let pendingRefund = null;
   try {
@@ -2031,7 +2037,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
     const geminiNeedsHost =
       Boolean(normalizeEnv(process.env.LAOZHANG_GEMINI_MODEL)) &&
       !/^https?:\/\//i.test(normalizeEnv(process.env.LAOZHANG_GEMINI_MODEL));
-    if (geminiNeedsHost && !LAOZHANG_PRIMARY_HOST) {
+    if (!imageOptions && geminiNeedsHost && !LAOZHANG_PRIMARY_HOST) {
       return reply(500, {
         error:
           "Задайте LAOZHANG_URL полным URL (https://…) или укажите LAOZHANG_GEMINI_MODEL полным адресом.",
@@ -2053,17 +2059,15 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
       LAOZHANG_GEMINI_MODEL
     );
 
-    if (!candidateUrl && !geminiFullUrl) {
+    if (!imageOptions && !candidateUrl && !geminiFullUrl) {
       return reply(500, {
         error:
           "Нет канала генерации: задайте LAOZHANG_URL и/или LAOZHANG_GEMINI_MODEL",
       });
     }
 
-    const transparentBackground = reqBody?.transparentBackground === true;
-    // Прозрачный фон умеет только flare-модель (GPT_MODEL): Gemini не подключаем,
-    // при её сбое честно отвечаем, что прозрачность недоступна.
-    // JPEG без альфа-канала: с background=transparent API вернёт ошибку, поэтому всегда PNG.
+    const transparentBackground = imageOptions ? imageOptions.transparent : reqBody?.transparentBackground === true;
+    // В GPT-ветке прозрачность требует PNG. Для Nano Banana 3 формат проверяем в ответе Gemini.
     const imageOutputParams = transparentBackground
       ? { background: "transparent", output_format: "png" }
       : {};
@@ -2090,7 +2094,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
     };
 
     const downloadImageAsBase64 = async (url) => {
-      const r = await fetch(url);
+      const r = await fetch(url, { signal });
       if (!r.ok) {
         throw new Error(`Не удалось скачать изображение: ${r.status}`);
       }
@@ -2128,6 +2132,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
       const inline = Array.isArray(parts)
         ? parts
             .map((part) => {
+              if (part?.thought) return null;
               const inner = part?.inline_data || part?.inlineData;
               if (typeof inner?.data !== "string") return null;
               return {
@@ -2309,11 +2314,14 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
       return true;
     };
 
-    const attemptGeminiUpstream = async (url, apiKey, attemptIndex, socketTry) => {
+    const attemptGeminiUpstream = async (url, apiKey, attemptIndex, socketTry, nativeModel) => {
       const prompt = extractPromptText(upstreamPayloadBase);
       const parts = [];
       const text = typeof prompt === "string" ? prompt.trim() : "";
       if (text) parts.push({ text });
+      if (nativeModel === NANO_BANANA_3) {
+        parts.push({ text: "Return one flattened raster image. Do not output layers, SVG or multiple versions." });
+      }
 
       for (const img of inlineImages) {
         const clean = String(img.data || "")
@@ -2334,13 +2342,16 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
         });
       }
 
+      const imageConfig = {
+        ...(typeof reqBody?.aspectRatio === "string" && { aspectRatio: reqBody.aspectRatio }),
+        ...(imageOptions && { imageSize: imageOptions.size }),
+        ...(nativeModel === NANO_BANANA_3 && { background: transparentBackground ? "transparent" : "opaque" }),
+      };
       const jsonBody = {
         contents: [{ role: "user", parts }],
         generationConfig: {
-          responseModalities: ["TEXT", "IMAGE"],
-          ...(typeof reqBody?.aspectRatio === "string" && reqBody.aspectRatio
-            ? { imageConfig: { aspectRatio: reqBody.aspectRatio } }
-            : {}),
+          responseModalities: imageOptions ? ["IMAGE"] : ["TEXT", "IMAGE"],
+          ...(Object.keys(imageConfig).length && { imageConfig }),
         },
       };
 
@@ -2379,7 +2390,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
           request_id: requestId,
           attempt: attemptIndex,
           socketTry,
-          model: LAOZHANG_GEMINI_MODEL,
+          model: nativeModel,
           status: upstreamResponse.status,
           provider_code: providerCode(raw),
           elapsed_ms: Date.now() - startedAt,
@@ -2396,13 +2407,43 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
         return false;
       }
 
-      const extractedImages = await extractImagesFromRaw(raw);
+      const candidates = Array.isArray(raw?.candidates) ? raw.candidates : [];
+      const blocked = [raw?.promptFeedback?.blockReason, ...candidates.map(candidate => candidate?.finishReason)]
+        .some(reason => /^(?:IMAGE_)?(?:SAFETY|PROHIBITED_CONTENT|BLOCKLIST)$/i.test(reason || ""));
+      if (blocked) {
+        lastError = { index: attemptIndex, status: 451, code: "content_safety" };
+        return false;
+      }
+      let extractedImages = await extractImagesFromRaw(raw);
+      if (imageOptions) {
+        extractedImages = extractedImages.filter(item => /^image\/(?:png|jpeg|webp)$/i.test(item.mimeType));
+      }
+      if (imageOptions?.size === "2K" || imageOptions?.transparent) {
+        const validated = [];
+        for (const item of extractedImages) {
+          try {
+            const image = sharp(Buffer.from(item.imageData, "base64"), { limitInputPixels: 16_000_000 });
+            const meta = await image.metadata();
+            // Поддерживаем разные пропорции 2K, отсекаем ответ размером 1K.
+            if (imageOptions.size === "2K" && meta.width * meta.height < 3_000_000) continue;
+            if (imageOptions.transparent) {
+              if (meta.format !== "png" || !meta.hasAlpha) continue;
+              const { channels } = await image.stats();
+              const alpha = channels.at(-1);
+              if (alpha.min === 255 || alpha.max === 0) continue;
+              item.mimeType = "image/png";
+            }
+            validated.push(item);
+          } catch { /* Некорректный файл не выдаём пользователю. */ }
+        }
+        extractedImages = validated;
+      }
 
       console.info("Laozhang Gemini upstream response processed", {
         request_id: requestId,
         attempt: attemptIndex,
         socketTry,
-        model: LAOZHANG_GEMINI_MODEL,
+        model: nativeModel,
         status: upstreamResponse.status,
         elapsed_ms: Date.now() - startedAt,
         image_count: extractedImages.length,
@@ -2411,7 +2452,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
         lastError = {
           index: attemptIndex,
           status: 502,
-          message: "Сервис вернул ответ без изображения",
+          message: "Сервис не вернул изображение требуемого формата",
         };
         return false;
       }
@@ -2499,7 +2540,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
       return false;
     };
 
-    const runGeminiAttempt = async (url, apiKey, attemptIndex) => {
+    const runGeminiAttempt = async (url, apiKey, attemptIndex, nativeModel) => {
       const maxSocketAttempts = 1 + laozhangSocketRetries;
 
       for (let socketTry = 0; socketTry < maxSocketAttempts; socketTry++) {
@@ -2510,14 +2551,14 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
           );
           console.warn("Laozhang Gemini socket retry after transient failure.", {
             request_id: requestId,
-            model: LAOZHANG_GEMINI_MODEL,
+            model: nativeModel,
             attempt: attemptIndex,
             socketTry: socketTry + 1,
           });
         }
 
         try {
-          const ok = await attemptGeminiUpstream(url, apiKey, attemptIndex, socketTry + 1);
+          const ok = await attemptGeminiUpstream(url, apiKey, attemptIndex, socketTry + 1, nativeModel);
           if (ok) return true;
           return false;
         } catch (error) {
@@ -2531,7 +2572,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
 
           console.error("Laozhang Gemini upstream fetch exception.", {
             request_id: requestId,
-            model: LAOZHANG_GEMINI_MODEL,
+            model: nativeModel,
             attempt: attemptIndex,
             socketTry: socketTry + 1,
             elapsed_ms: Date.now() - startedAt,
@@ -2573,29 +2614,27 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
     };
 
     const tierDefs = [];
-    if (candidateUrl) {
-      tierDefs.push({
-        run: () => runLaozhangAttempt(candidateUrl, LAOZHANG_API_KEY, 1, GPT_MODEL),
-      });
+    const addGemini = (url, model) => {
+      const attempt = tierDefs.length + 1;
+      tierDefs.push({ model, run: () => runGeminiAttempt(url, LAOZHANG_API_KEY, attempt, model) });
+    };
+    const addGpt = model => {
+      const attempt = tierDefs.length + 1;
+      tierDefs.push({ model, run: () => runLaozhangAttempt(candidateUrl, LAOZHANG_API_KEY, attempt, model) });
+    };
+    const configuredGeminiId = /\/models\/([^/:]+):generateContent/i.exec(geminiFullUrl)?.[1];
+    if (imageOptions?.model === NANO_BANANA_3) addGemini(nanoBananaUrl(NANO_BANANA_3), NANO_BANANA_3);
+    if (imageOptions && !transparentBackground) {
+      const url = configuredGeminiId === NANO_BANANA_21 ? geminiFullUrl : nanoBananaUrl(NANO_BANANA_21);
+      addGemini(url, NANO_BANANA_21);
     }
-    // Цепочка для обычных фото: flare → gpt-image-2 → Gemini.
-    // Прозрачный фон умеет только flare — запасные для него не подключаем.
-    if (
-      candidateUrl &&
-      !transparentBackground &&
-      GPT_FALLBACK_MODEL &&
-      GPT_FALLBACK_MODEL !== GPT_MODEL
-    ) {
-      tierDefs.push({
-        run: () =>
-          runLaozhangAttempt(candidateUrl, LAOZHANG_API_KEY, 2, GPT_FALLBACK_MODEL),
-      });
+    // Основной генератор сохраняет прежний порядок. В чате GPT — резерв только для 1K без альфы.
+    if (candidateUrl && (!imageOptions || (!transparentBackground && imageOptions.size === "1K"))) {
+      addGpt(GPT_MODEL);
+      if (!transparentBackground && GPT_FALLBACK_MODEL && GPT_FALLBACK_MODEL !== GPT_MODEL) addGpt(GPT_FALLBACK_MODEL);
     }
-    // Gemini не умеет прозрачный фон — вместо PNG с альфой молча вернул бы обычную картинку.
-    if (geminiFullUrl && !transparentBackground) {
-      tierDefs.push({
-        run: () => runGeminiAttempt(geminiFullUrl, LAOZHANG_API_KEY, 3),
-      });
+    if (!imageOptions && geminiFullUrl && !transparentBackground) {
+      addGemini(geminiFullUrl, configuredGeminiId || NANO_BANANA_21);
     }
     signal?.throwIfAborted();
     const reservation = deferCharge ? { ok: true, balance: currentBalance } : await reserveBalance(
@@ -2618,7 +2657,9 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
     const reconnectNotices = [];
     let fallbackTierUsed = 0;
 
-    const safetyCodes = new Set(["image_safety", "moderation_blocked", "content_safety"]);
+    const isSafetyFailure = error => error.status === 451
+      || ["image_safety", "moderation_blocked", "content_safety"].includes(String(error.code || "").toLowerCase())
+      || /safety|content policy|moderation/i.test(error.message || "");
 
     for (let i = 0; i < tierDefs.length; i++) {
       signal?.throwIfAborted();
@@ -2638,7 +2679,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
         fallbackTierUsed = i + 1;
         break;
       }
-      if (safetyCodes.has(lastError.code)) break;
+      if (isSafetyFailure(lastError)) break;
     }
 
     signal?.throwIfAborted();
@@ -2653,7 +2694,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
       generationErrors.push(lastError);
       const msg = String(lastError?.message || "");
       const safetyRejected =
-        safetyCodes.has(lastError.code) ||
+        isSafetyFailure(lastError) ||
         /safety|rejected by the|content policy|moderation|not allowed/i.test(
           msg
         );
@@ -2669,7 +2710,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
       const socketLikeFailure =
         Number(lastError?.status) === 503 &&
         /fetch failed|socket|timeout/i.test(msg);
-      // Прозрачный фон делает только flare-модель, запасных нет — говорим прямо
+      // Прозрачный режим не переключается на модель без поддержки альфа-канала.
       if (transparentBackground) {
         // 451 = модерация провайдера (content_safety): сообщение у неё пустое,
         // общая проверка на «safety» выше её не ловит
@@ -2719,6 +2760,7 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
       failed: Math.max(0, requestedCount - generatedImages.length),
       errors: generationErrors,
       fallbackTier: fallbackTierUsed,
+      imageModel: tierDefs[fallbackTierUsed - 1]?.model,
       cascadeTotal,
       reconnectNotices:
         fallbackTierUsed > 1 ? reconnectNotices : [],
@@ -2743,9 +2785,12 @@ async function generateImage(chatId, reqBody, requestId, { deferCharge = false, 
   }
 }
 
-app.post("/api/generate-image", requireChatId, async (req, res) => {
-  const { status, body } = await runImageGeneration(req.chatId, req.body);
-  return res.status(status).json(body);
+registerSiteImageRequests({
+  app, requireChatId, supabase, runImageGeneration,
+  usersTable: SUPABASE_USERS_TABLE, idColumn: SUPABASE_CHAT_ID_COLUMN,
+  balanceColumn: SUPABASE_BALANCE_COLUMN,
+  ensureUser: async chatId => await getUserByChatId(chatId)
+    || (AUTO_CREATE_USER ? await createUserIfMissing(chatId) : null),
 });
 
 app.post("/api/generate-video/start", requireChatId, async (req, res) => {
@@ -3020,8 +3065,6 @@ registerAssistantRoutes(app, {
   refundBalance,
   getPricingPlans: () => getPricingPlans(SUPABASE_PRICES_TABLE), // {{tariffs}} в промте
   mapPlanForFrontend,
-  // Номер шага каскада → подпись модели на карточке картинки
-  imageModelName: (tier) => (Number(tier) >= 3 ? "Nano Banana 2.1" : "GPT Image"),
 });
 
 const server = app.listen(PORT, () => {

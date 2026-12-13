@@ -13,6 +13,7 @@ import { createImageStore } from "./assistant-images.js";
 import { createAssistantFile } from "./assistant-create-file.js";
 import { createFileStore } from "./assistant-files.js";
 import { registerTelegramRoutes } from "./assistant-telegram.js";
+import { imageModelName, parseAssistantImageOptions } from "./assistant-image-options.js";
 
 const SYSTEM_PROMPT_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -475,7 +476,6 @@ export function registerAssistantRoutes(app, deps) {
     createUserIfMissing,
     autoCreateUser,
     runImageGeneration,
-    imageModelName,
     getPricingPlans,
     mapPlanForFrontend,
   } = deps;
@@ -635,6 +635,11 @@ export function registerAssistantRoutes(app, deps) {
       } else if (row.role === "tool") {
         // Восстанавливаем пару «вызов инструмента → результат»
         const callId = `call_${row.id}`;
+        let toolArgs = row.content || "{}";
+        try {
+          const { image_options, actual_model, ...originalArgs } = JSON.parse(toolArgs);
+          if (image_options || actual_model) toolArgs = JSON.stringify(originalArgs);
+        } catch { /* Сохраняем старое представление аргументов. */ }
         messages.push({
           role: "assistant",
           content: null,
@@ -642,7 +647,7 @@ export function registerAssistantRoutes(app, deps) {
             {
               id: callId,
               type: "function",
-              function: { name: row.tool_name || "generate_image", arguments: row.content || "{}" },
+              function: { name: row.tool_name || "generate_image", arguments: toolArgs },
             },
           ],
         });
@@ -715,7 +720,7 @@ export function registerAssistantRoutes(app, deps) {
     return data;
   }
 
-  async function generateAndStore({ chatId, prompt, aspect, refPaths = [], job, signal }) {
+  async function generateAndStore({ chatId, prompt, aspect, refPaths = [], job, signal, imageOptions }) {
     const user = await getUserByChatId(chatId);
     if (balanceOf(user) < 1) {
       return {
@@ -726,18 +731,24 @@ export function registerAssistantRoutes(app, deps) {
     }
 
     const reqBody = { prompt, size: ASPECT_TO_SIZE[aspect], aspectRatio: aspect };
-    const refs = (await Promise.all(refPaths.map(images.downloadAsJpeg))).filter(Boolean);
+    const refs = (await Promise.all(refPaths.map(path =>
+      images.downloadReference(path, { keepAlpha: Boolean(imageOptions) })
+    ))).filter(Boolean);
+    if (imageOptions && refs.length !== refPaths.length) {
+      return { error: "missing_reference", message: "Не удалось получить исходное фото. Прикрепи его ещё раз." };
+    }
     if (refs.length === 1) reqBody.image = refs[0];
     else if (refs.length > 1) reqBody.images = refs;
 
-    const { status, body } = await runImageGeneration(chatId, reqBody, { deferCharge: true, signal });
+    const { status, body } = await runImageGeneration(chatId, reqBody, { deferCharge: true, signal, imageOptions });
     signal?.throwIfAborted();
     if (status !== 200 || !body?.images?.length) {
       const code = status === 402 ? "insufficient_balance" : body?.code || "generation_failed";
       return { error: code, balance: body?.balance, message: body?.error || "Генерация не удалась, ничего не списано" };
     }
 
-    const imagePath = await images.saveImage(chatId, body.images[0].data);
+    const model = imageModelName(body.imageModel);
+    const imagePath = await images.saveImage(chatId, body.images[0].data, imageOptions);
     if (imagePath) job.cleanup.push(() => images.removePaths([imagePath]));
     const signed = imagePath ? (await images.signPaths([imagePath])).get(imagePath) : null;
     if (!signed) return { error: "storage_failed", balance: body.balance, message: "Не удалось сохранить картинку. Генерация не списана." };
@@ -748,12 +759,15 @@ export function registerAssistantRoutes(app, deps) {
       imagePath,
       row: {
         role: "tool", tool_name: "generate_image",
-        content: JSON.stringify({ prompt, aspect_ratio: aspect, ...(refPaths.length ? { refs: refPaths } : {}) }),
-        image_url: imagePath, last_viewed_at: now, result_model: imageModelName(body.fallbackTier),
+        content: JSON.stringify({
+          prompt, aspect_ratio: aspect, ...(refPaths.length ? { refs: refPaths } : {}),
+          image_options: imageOptions, actual_model: model,
+        }),
+        image_url: imagePath, last_viewed_at: now, result_model: model,
       },
       image: {
         path: imagePath, url: signed.url, preview_url: signed.preview, prompt, aspect_ratio: aspect,
-        model: imageModelName(body.fallbackTier), expires_at: expiresAtOf(now),
+        model, image_size: imageOptions?.size, expires_at: expiresAtOf(now),
       },
     };
   }
@@ -779,7 +793,7 @@ export function registerAssistantRoutes(app, deps) {
   }
 
   /** generate_image от модели: разбор аргументов → generateAndStore → события в стрим. */
-  async function runGenerateImageTool({ chatId, rawArgs, send, allowedRefs = new Set(), job, signal }) {
+  async function runGenerateImageTool({ chatId, rawArgs, send, allowedRefs = new Set(), job, signal, imageOptions }) {
     let args = {};
     try {
       args = JSON.parse(rawArgs || "{}");
@@ -798,13 +812,18 @@ export function registerAssistantRoutes(app, deps) {
       .filter((p) => images.ownsPath(chatId, p) && allowedRefs.has(p))
       .slice(0, MAX_IMAGES);
 
-    send("tool_start", { prompt, aspect_ratio: aspect });
-    const result = await generateAndStore({ chatId, prompt, aspect, refPaths, job, signal });
-    if (!result.ok) {
-      send("tool_error", { code: result.error, message: result.message, balance: result.balance });
-      return { error: result.error, message: result.message };
+    send("tool_start", { prompt, aspect_ratio: aspect, image_size: imageOptions?.size });
+    const heartbeat = imageOptions ? setInterval(() => send("heartbeat", {}), 15_000).unref() : null;
+    try {
+      const result = await generateAndStore({ chatId, prompt, aspect, refPaths, job, signal, imageOptions });
+      if (!result.ok) {
+        send("tool_error", { code: result.error, message: result.message, balance: result.balance });
+        return { error: result.error, message: result.message };
+      }
+      return { ok: true, prepared: result };
+    } finally {
+      if (heartbeat) clearInterval(heartbeat);
     }
-    return { ok: true, prepared: result };
   }
 
   /** Сообщение-картинка юзера: { row, conv } или null, если чужое. */
@@ -846,7 +865,8 @@ export function registerAssistantRoutes(app, deps) {
       const refPaths = (Array.isArray(args.refs) ? args.refs : [])
         .filter((p) => typeof p === "string" && images.ownsPath(chatId, p))
         .slice(0, MAX_IMAGES);
-      const { status, error, message, ...result } = await saveDirectImage(req, owned.conv.id, { prompt, aspect, refPaths });
+      const imageOptions = parseAssistantImageOptions(args.image_options) || undefined;
+      const { status, error, message, ...result } = await saveDirectImage(req, owned.conv.id, { prompt, aspect, refPaths, imageOptions });
       return res.status(status).json(error ? { error: message || "Не удалось сохранить картинку", code: error, balance: result.balance } : result);
     } catch (error) {
       console.error("assistant regenerate error", error);
@@ -861,6 +881,8 @@ export function registerAssistantRoutes(app, deps) {
     const chatId = req.chatId;
     const prompt = String(req.body?.prompt || "").trim().slice(0, 4000);
     const aspect = ASPECT_TO_SIZE[req.body?.aspect_ratio] ? req.body.aspect_ratio : "1:1";
+    const imageOptions = parseAssistantImageOptions(req.body?.image_options);
+    if (imageOptions === null) return res.status(400).json({ code: "INVALID_IMAGE_OPTIONS", error: "Выбери доступные модель и формат изображения." });
     if (!prompt) return res.status(400).json({ error: "Нет промта" });
     if (inFlight.has(chatId)) {
       return res.status(429).json({ error: "Дождись окончания прошлого запроса", code: "BUSY" });
@@ -875,7 +897,7 @@ export function registerAssistantRoutes(app, deps) {
         .maybeSingle();
       if (!conv) return res.status(404).json({ error: "Диалог не найден" });
 
-      const { status, error, message, ...result } = await saveDirectImage(req, conv.id, { prompt, aspect });
+      const { status, error, message, ...result } = await saveDirectImage(req, conv.id, { prompt, aspect, imageOptions });
       return res.status(status).json(error ? { error: message || "Не удалось сохранить картинку", code: error, balance: result.balance } : result);
     } catch (error) {
       console.error("assistant generate error", error);
@@ -1034,6 +1056,8 @@ export function registerAssistantRoutes(app, deps) {
               expires_at: expiresAtOf(row.created_at),
               prompt: args.prompt || "",
               aspect_ratio: args.aspect_ratio,
+              model: args.actual_model,
+              image_size: args.image_options?.size,
             };
           }
           if (row.role === "assistant" && !row.content && !row.files?.length) return null;
@@ -1163,7 +1187,7 @@ export function registerAssistantRoutes(app, deps) {
    * Возвращает { error: { status, body } }, если отказали до начала ответа, иначе { ok: true }.
    */
   async function runChatTurn(
-    { chatId, message, imagePaths = [], filePaths = [], conversationId = null, newConversation = null, username = null, requestId = randomUUID() },
+    { chatId, message, imagePaths = [], filePaths = [], conversationId = null, newConversation = null, username = null, requestId = randomUUID(), imageOptions },
     { onOpen = () => {}, send = () => {}, signal = null, allowFiles = false } = {}
   ) {
     const startedAt = Date.now();
@@ -1341,7 +1365,7 @@ export function registerAssistantRoutes(app, deps) {
           for (const [i, call] of result.toolCalls.entries()) {
             let output = { error: "one_attachment_per_turn" };
             if (i === 0 && call.name === "generate_image") {
-              const image = await runGenerateImageTool({ chatId, rawArgs: call.arguments, send, allowedRefs, job, signal });
+              const image = await runGenerateImageTool({ chatId, rawArgs: call.arguments, send, allowedRefs, job, signal, imageOptions });
               if (image.ok) {
                 generatedImage = image.prepared;
                 output = { ok: true, image_path: generatedImage.imagePath };
@@ -1393,16 +1417,16 @@ export function registerAssistantRoutes(app, deps) {
       }
 
       const fail = (code, message) => {
-        send("error", { code, message, image: Boolean(generatedImage) });
+        send("error", { code, message, image: Boolean(generatedImage) || code === "IMAGE_FAILED" });
         send("done", { failed: true });
         return { ok: false };
       };
       if (signal?.aborted) return fail("CANCELLED", "Ответ остановлен.");
       if (upstreamFailed) return fail("UPSTREAM", "Ответ прервался. Попробуй ещё раз.");
-      if (!fullText.trim() && !attachmentMade) return fail("EMPTY_RESPONSE", "Ассистент вернул пустой ответ. Попробуй ещё раз.");
       if (imageFailed && !generatedImage) {
         return fail("IMAGE_FAILED", toolFallbackText(lastToolOutput));
       }
+      if (!fullText.trim() && !attachmentMade) return fail("EMPTY_RESPONSE", "Ассистент вернул пустой ответ. Попробуй ещё раз.");
 
       const units = tokensIn + tokensOut * CFG.outWeight;
       const costUsd = Number(((tokensIn * CFG.priceIn + tokensOut * CFG.priceOut) / 1e6).toFixed(6));
@@ -1477,6 +1501,8 @@ export function registerAssistantRoutes(app, deps) {
 
   /* --- Чат на сайте: ответ стримом (SSE) --- */
   app.post("/api/assistant/chat", requireChatId, needDb, async (req, res) => {
+    const imageOptions = parseAssistantImageOptions(req.body?.image_options);
+    if (imageOptions === null) return res.status(400).json({ code: "INVALID_IMAGE_OPTIONS", error: "Выбери доступные модель и формат изображения." });
     let streamOpen = false;
     const send = (event, data) => {
       if (!streamOpen || res.writableEnded) return;
@@ -1501,6 +1527,7 @@ export function registerAssistantRoutes(app, deps) {
           ),
           conversationId: Number(req.body?.conversation_id) || null,
           requestId: req.body?.request_id,
+          imageOptions,
         },
         {
           signal: controller.signal,

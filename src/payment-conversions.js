@@ -11,7 +11,7 @@ export function normalizePaymentId(value) {
   return /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(uuid) ? uuid : null;
 }
 
-export function paymentReturnUrl(value, reference, allowedOrigins) {
+export function paymentReturnUrl(value, reference, allowedOrigins, returnPath) {
   try {
     const url = new URL(value);
     const credentials = /^(session(?:_?id|_?token)?|(?:access_?|refresh_?|id_?|auth_?)?token|authorization)$/i;
@@ -23,6 +23,9 @@ export function paymentReturnUrl(value, reference, allowedOrigins) {
     url.username = "";
     url.password = "";
     if (allowedOrigins.includes(url.origin)) {
+      if (url.pathname === "/" && ["/assistant/", "/ozhivit-foto/", "/ubrat-fon/"].includes(returnPath)) {
+        url.pathname = returnPath;
+      }
       url.searchParams.set("payment_ref", reference);
     }
     return url.href;
