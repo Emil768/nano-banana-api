@@ -6,6 +6,7 @@ import cors from "cors";
 import cookieParser from "cookie-parser";
 import { createClient } from "@supabase/supabase-js";
 import sharp from "sharp";
+import { installHttpStats } from "./http-stats.js";
 import { registerDescribeRoutes } from "./describe.js";
 import { registerSiteImageRequests } from "./site-image-requests.js";
 import { NANO_BANANA_21, NANO_BANANA_3 } from "./assistant-image-options.js";
@@ -299,6 +300,7 @@ const supabase =
     : null;
 
 app.set("trust proxy", 1);
+const httpStats = installHttpStats(app, { supabase, token: normalizeEnv(process.env.HTTP_STATS_TOKEN) });
 app.use((req, res, next) => {
   const origin = req.get("Origin");
   if (!origin || ALLOWED_ORIGINS.includes(origin)) return next();
@@ -3102,6 +3104,22 @@ const server = app.listen(PORT, () => {
   console.log(`Backend started on port ${PORT}`);
   startPaymentConversions({ supabase, token: METRIKA_OFFLINE_TOKEN });
 });
+
+// Give completed HTTP metric events a chance to reach Supabase on a normal restart.
+let shuttingDown = false;
+function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const deadline = setTimeout(() => process.exit(0), 10_000);
+  void httpStats.flush();
+  server.close(async () => {
+    await httpStats.flush();
+    clearTimeout(deadline);
+    process.exit(0);
+  });
+}
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);
 
 server.on("error", (err) => {
   if (err?.code === "EADDRINUSE") {
