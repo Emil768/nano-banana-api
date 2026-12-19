@@ -23,6 +23,8 @@ import {
   assistantTierGrant,
   assistantPlanLines,
 } from "./assistant.js";
+import { createWebSearch } from "./web-search.js";
+import { registerWebSearchInternalRoute } from "./web-search-internal.js";
 
 
 dotenv.config();
@@ -300,6 +302,10 @@ const supabase =
     : null;
 
 app.set("trust proxy", 1);
+// Закрытый маршрут поиска для n8n: строго до глобального CORS и JSON-парсера 40 МБ, без CORS-заголовков
+const webSearch = createWebSearch({ supabase });
+registerWebSearchInternalRoute(app, { searchWeb: webSearch });
+
 const httpStats = installHttpStats(app, { supabase, token: normalizeEnv(process.env.HTTP_STATS_TOKEN) });
 app.use((req, res, next) => {
   const origin = req.get("Origin");
@@ -3067,6 +3073,7 @@ registerAssistantRoutes(app, {
   refundBalance,
   getPricingPlans: () => getPricingPlans(SUPABASE_PRICES_TABLE), // {{tariffs}} в промте
   mapPlanForFrontend,
+  webSearch,
 });
 
 const server = app.listen(PORT, () => {

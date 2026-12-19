@@ -203,6 +203,29 @@ n8n шлёт сообщение юзера в режиме `select_type = chat` 
 - `ASSISTANT_BOT_SECRET` — секрет, n8n шлёт его в заголовке `X-Bot-Secret` (сгенерировать: `openssl rand -hex 24`)
 - `ASSISTANT_TG_BOT_TOKEN` — токен бота, которым отвечать; пусто — берётся `TELEGRAM_BOT_TOKEN` (должен быть тот же бот, что в n8n)
 
+### Интернет-поиск (AI-16, Этап 1 — флаги выключены по умолчанию)
+
+Общий модуль — `src/web-search.js` (`createWebSearch({ supabase })` → `searchWeb({ query, region?, requestId, project, signal, userKey })`), фиксированный upstream `POST https://searchapi.api.cloud.yandex.net/v2/web/search`. Статусы: `ok | empty | timeout | rate_limited | unavailable | blocked`, до 5 источников `{ id, title, url, snippet }`. Тайм-аут 4 с (не больше), `redirect: "error"`, без ретраев и второго провайдера, страницы не скачиваются. Квоты атомарные через `sql/web-search-quota.sql` (счётчики попыток: 3 на пользователя в день, 100 на проект, 100 общий предохранитель пилота; по `requestId` повторная попытка блокируется). Без доступного хранилища квот платный вызов не выполняется.
+
+Перед использованием в тестовом окружении отдельно применить `sql/web-search-quota.sql` (в прод и в Supabase без согласования не применять).
+
+Env (значения только в тестовом секрет-хранилище; все флаги по умолчанию `false`):
+- `YANDEX_SEARCH_API_KEY` — ключ с областью `yc.search-api.execute` сервисного аккаунта с ролью `search-api.webSearch.user` в отдельном тестовом каталоге
+- `YANDEX_SEARCH_FOLDER_ID` — Folder ID этого тестового каталога
+- `WEB_SEARCH_ENABLED` (`false`) — общий предохранитель платного поиска внутри адаптера
+- `WEB_SEARCH_NANO_WEB_ENABLED` (`false`) — отдельный вход: веб-ассистент сайта (`web_search: true` в `POST /api/assistant/chat`)
+- `WEB_SEARCH_VIBE_ENABLED` (`false`) — отдельный вход: закрытый `POST /api/internal/web-search` для тестовой копии VIBE GPT
+- `WEB_SEARCH_N8N_INTERNAL_SECRET` — отдельный секрет только для n8n, заголовок `X-Web-Search-Key`; на сервере привязан к `project: "vibe-gpt"` (`project` из тела запроса игнорируется)
+- `WEB_SEARCH_USER_DAILY_LIMIT` (`3`), `WEB_SEARCH_PROJECT_TOTAL_LIMIT` (`100`), `WEB_SEARCH_GLOBAL_TOTAL_LIMIT` (`100`) — лимиты попыток; `WEB_SEARCH_TIMEOUT_MS` (`4000`, жёстко ограничено сверху 4000)
+
+Правила маршрута `/api/internal/web-search`: только `POST`, `Origin` или `Sec-Fetch-Site` → 403 (из браузерного JS не вызвать, CORS-заголовков нет), тело до 16 КБ, обязательные `query` и `user_key` (для дневной квоты, хешируется HMAC-SHA256), необязательные `requestId` и `region` (числовой ID региона Яндекса, только по явной задаче). Переадресаций нет, ключ Яндекса в n8n не передаётся.
+
+Веб-ассистент: необязательный булев `web_search` в `POST /api/assistant/chat`. Поиск только по текущему `message` без вложений (иначе 400 `WEB_SEARCH_ATTACHMENTS`), после авторизации, дедупликации `request_id`, лимитов и бюджетного допуска, до вызова модели, с тем же `AbortSignal`. На поисковом ходе генерация изображений и файлов отключены (`tools` и `tool_choice` не передаются модели). События SSE: сразу после открытия потока приходит `search_status` (`{ text: "Ищу источники…" }`), затем `meta`, проверенный буферизованный `delta` и `done` с полем `sources: [{id,title,url}]` (и `web_search: true`, `search_status`; при сбое поиска `sources` пустой, `search_status` — статус отказа, а текст ответа честно сообщает, что источников нет). В `content` сохранённого ответа уже есть отдельный раздел `Источники:` с серверными ссылками, поэтому повтор по `request_id` (`replayed: true`) и перезагрузка истории показывают те же ссылки без нового поиска. В `GET /api/assistant/state` добавлено `web_search_enabled`. Обычные сообщения, Telegram-адаптер и `runChatTurn` без `webSearch` работают как раньше.
+
+Откат по входам: `WEB_SEARCH_VIBE_ENABLED=false` (и в n8n `VIBE_SEARCH_PILOT_ENABLED` не `'true'` / фикстуры `VIBE_SEARCH_FIXTURES='true'`) для VIBE GPT, `WEB_SEARCH_NANO_WEB_ENABLED=false` для сайта, общий предохранитель `WEB_SEARCH_ENABLED=false`. Обычный чат продолжает работать.
+
+Локальные тесты без сети и ключей: `npm test` (Node 22 `node:test`, fetch/Postgres/Supabase подменены моками и фикстурами).
+
 ### Надёжное сохранение и история ассистента
 
 Перед выкладкой бэкенда выполни [assistant-requests.sql](sql/assistant-requests.sql) после ранее установленной схемы ассистента, включая assistant-window.sql и assistant-files.sql. Миграция добавляет недостающую колонку `assistant_conversations.source`, служебный реестр и RPC. Отдельно `assistant-telegram.sql` запускать не требуется. Его индекс по пользователю и каналу нужен только для ускорения поиска последнего чата в Telegram. Затем выкати бэкенд, а следом страницу /assistant/ с её JS и CSS.

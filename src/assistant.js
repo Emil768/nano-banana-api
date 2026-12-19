@@ -14,6 +14,13 @@ import { createAssistantFile } from "./assistant-create-file.js";
 import { createFileStore } from "./assistant-files.js";
 import { registerTelegramRoutes } from "./assistant-telegram.js";
 import { imageModelName, parseAssistantImageOptions } from "./assistant-image-options.js";
+import {
+  SOURCES_MAX_TOKENS,
+  buildSourcesPromptBlock,
+  finalizeSearchAnswer,
+  searchFailureText,
+  searchSystemPrompt,
+} from "./web-search.js";
 
 const SYSTEM_PROMPT_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -67,6 +74,9 @@ const TIERS = {
 
 /** Флаг читается на каждом запросе: рубильник без правок кода. */
 const enforceLimit = () => str("ASSISTANT_ENFORCE_LIMIT", "true") !== "false";
+
+/** Отдельный рубильник поиска для веб-ассистента сайта (по умолчанию выключен). */
+const nanoWebSearchEnabled = () => str("WEB_SEARCH_NANO_WEB_ENABLED", "false") === "true";
 
 /** Сколько фото юзер может прикрепить к сообщению (как на обычной генерации). */
 const MAX_IMAGES = 4;
@@ -357,7 +367,8 @@ async function spentTodayUsd(supabase) {
  */
 const toolsFor = (allowFiles) => allowFiles ? [...TOOLS, FILE_TOOL] : TOOLS;
 
-async function streamCompletion({ apiKey, messages, signal, onText, allowFiles = false, maxTokens = CFG.maxTokens }) {
+async function streamCompletion({ apiKey, messages, signal, onText, allowFiles = false, maxTokens = CFG.maxTokens, tools = undefined }) {
+  const effectiveTools = tools === undefined ? toolsFor(allowFiles) : Array.isArray(tools) ? tools : [];
   const response = await fetch(CFG.apiUrl, {
     method: "POST",
     signal,
@@ -368,7 +379,7 @@ async function streamCompletion({ apiKey, messages, signal, onText, allowFiles =
     body: JSON.stringify({
       model: CFG.model,
       messages,
-      tools: toolsFor(allowFiles),
+      ...(effectiveTools.length ? { tools: effectiveTools } : {}),
       max_completion_tokens: maxTokens,
       reasoning_effort: CFG.reasoningEffort,
       stream: true,
@@ -446,16 +457,20 @@ const estimateTokens = (value) =>
 // Провайдер не возвращает точный расход до вызова. Для допуска используем
 // консервативную оценку текста, схем инструментов, формата и vision.
 const MIN_COMPLETION_TOKENS = 64;
-function promptTokenBudget(messages, allowFiles) {
+function promptTokenBudget(messages, allowFiles, tools = undefined) {
+  const effectiveTools = tools === undefined ? toolsFor(allowFiles) : Array.isArray(tools) ? tools : [];
   const imageTokens = messages.reduce((total, { content }) => total +
     (Array.isArray(content) ? content.reduce((sum, part) => sum + (
       part.type === "image_url" ? (part.image_url?.detail === "low" ? 2048 : 8192) : 0
     ), 0) : 0), 0);
-  return Buffer.byteLength(JSON.stringify({ messages, tools: toolsFor(allowFiles) })) + 512 + imageTokens;
+  return Buffer.byteLength(JSON.stringify({
+    messages,
+    ...(effectiveTools.length ? { tools: effectiveTools } : {}),
+  })) + 512 + imageTokens;
 }
 
-function completionTokenBudget(messages, allowFiles, units) {
-  const remaining = units - promptTokenBudget(messages, allowFiles);
+function completionTokenBudget(messages, allowFiles, units, tools = undefined) {
+  const remaining = units - promptTokenBudget(messages, allowFiles, tools);
   return Math.min(CFG.maxTokens, Math.floor(remaining / CFG.outWeight));
 }
 
@@ -478,6 +493,7 @@ export function registerAssistantRoutes(app, deps) {
     runImageGeneration,
     getPricingPlans,
     mapPlanForFrontend,
+    webSearch: searchWebForWeb = null,
   } = deps;
 
   const needDb = (_req, res, next) =>
@@ -934,6 +950,7 @@ export function registerAssistantRoutes(app, deps) {
         model_label: CFG.modelLabel,
         username: usernameOf(user), // для приветствия в новом чате
         image_ttl_days: CFG.imageTtlDays,
+        web_search_enabled: nanoWebSearchEnabled() && typeof searchWebForWeb === "function",
       });
     } catch (error) {
       console.error("assistant state error", error);
@@ -1187,16 +1204,23 @@ export function registerAssistantRoutes(app, deps) {
    * Возвращает { error: { status, body } }, если отказали до начала ответа, иначе { ok: true }.
    */
   async function runChatTurn(
-    { chatId, message, imagePaths = [], filePaths = [], conversationId = null, newConversation = null, username = null, requestId = randomUUID(), imageOptions },
-    { onOpen = () => {}, send = () => {}, signal = null, allowFiles = false } = {}
+    { chatId, message, imagePaths = [], filePaths = [], conversationId = null, newConversation = null, username = null, requestId = randomUUID(), imageOptions, webSearch = false },
+    { onOpen = () => {}, send = () => {}, signal = null, allowFiles = false, allowWebSearch = false } = {}
   ) {
     const startedAt = Date.now();
     const reject = (status, body) => ({ error: { status, body } });
+    const isSearchTurn = webSearch === true && allowWebSearch === true && typeof searchWebForWeb === "function";
 
     if (!uuid.test(String(requestId))) return reject(400, { code: "INVALID_REQUEST_ID" });
     if (!message) return reject(400, { error: "Пустое сообщение", code: "EMPTY" });
     if (message.length > CFG.maxMessageChars) {
       return reject(400, { error: `Сообщение длиннее ${CFG.maxMessageChars} символов`, code: "TOO_LONG" });
+    }
+    if (webSearch === true && (imagePaths.length || filePaths.length)) {
+      return reject(400, {
+        code: "WEB_SEARCH_ATTACHMENTS",
+        error: "Поиск в интернете работает без фото и файлов. Убери вложения или отправь без поиска.",
+      });
     }
     if (imagePaths.length > MAX_IMAGES) {
       return reject(400, { error: `Не больше ${MAX_IMAGES} фото`, code: "TOO_MANY_IMAGES" });
@@ -1274,11 +1298,20 @@ export function registerAssistantRoutes(app, deps) {
           : null,
         files_text: loaded.length ? loaded.map(files.blockFor).join("\n\n") : null,
       };
-      const unsupportedFile = allowFiles && asksForUnsupportedFile(message);
-      const modelContext = unsupportedFile
-        ? null
-        : await buildModelMessages(conversationId, userMessage, username || usernameOf(user));
-      if (allowFiles && modelContext) modelContext.messages[0].content += `\n\n${FILE_RULES}`;
+      const unsupportedFile = !isSearchTurn && allowFiles && asksForUnsupportedFile(message);
+      // На поисковом ходе история, вложения и user_facts в модель не идут; для допуска резервируем верхнюю границу блока источников
+      const modelContext = isSearchTurn
+        ? {
+            messages: [
+              { role: "system", content: searchSystemPrompt("я".repeat(SOURCES_MAX_TOKENS * 2)) },
+              { role: "user", content: message },
+            ],
+            allowedRefs: new Set(),
+          }
+        : unsupportedFile
+          ? null
+          : await buildModelMessages(conversationId, userMessage, username || usernameOf(user));
+      if (!isSearchTurn && allowFiles && modelContext) modelContext.messages[0].content += `\n\n${FILE_RULES}`;
       const budgetBefore = remainingBudget(user, state);
       const limitError = (reason, currentState) => ({
         code: "LIMIT_REACHED",
@@ -1287,11 +1320,17 @@ export function registerAssistantRoutes(app, deps) {
         state: currentState,
       });
       const minimum = Math.min(MIN_COMPLETION_TOKENS, CFG.maxTokens);
-      if (modelContext && completionTokenBudget(modelContext.messages, allowFiles, budgetBefore.units) < minimum) {
+      if (modelContext && completionTokenBudget(modelContext.messages, isSearchTurn ? false : allowFiles, budgetBefore.units) < minimum) {
         void logLimitHit(chatId, budgetBefore.reason);
         return reject(403, limitError(budgetBefore.reason, state));
       }
       onOpen();
+      if (isSearchTurn) {
+        return await runWebSearchTurn({
+          chatId, message, user, userMessage, conversationId, title, newConversation,
+          requestId, budgetBefore, job, signal, send, startedAt, minimum, limitError,
+        });
+      }
       let fullText = unsupportedFile ? UNSUPPORTED_FILE_REPLY : "";
       if (unsupportedFile) send("delta", { text: fullText });
       let tokensIn = 0;
@@ -1493,6 +1532,185 @@ export function registerAssistantRoutes(app, deps) {
     }
   }
 
+  /**
+   * Поисковый ход на сайте: источники запрашиваются после всех допусков и до первого вызова модели.
+   * Текст модели буферизуется целиком и уходит в SSE только после серверной проверки ссылок.
+   * На сбое/пустой выдаче модель не зовём и юниты юзера не списываем — честно говорим об отсутствии источников.
+   */
+  async function runWebSearchTurn({
+    chatId, message, user, userMessage, conversationId, title, newConversation,
+    requestId, budgetBefore, job, signal, send, startedAt, minimum, limitError,
+  }) {
+    const failSearch = (code, message, extra = {}) => {
+      send("error", { code, message, image: false, ...extra });
+      send("done", { failed: true });
+      return { ok: false };
+    };
+
+    try {
+      if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+      send("search_status", { status: "searching", text: "Ищу источники…" });
+
+      let found;
+      try {
+        found = await searchWebForWeb({
+          query: message,
+          requestId,
+          project: "nano-banana",
+          userKey: String(chatId),
+          signal: signal || undefined,
+        });
+      } catch {
+        found = { status: "unavailable", sources: [], reason: signal?.aborted ? "cancelled" : "adapter_error" };
+      }
+
+      if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+
+      if (!found || found.status !== "ok" || !Array.isArray(found.sources) || !found.sources.length) {
+        const status = typeof found?.status === "string" ? found.status : "unavailable";
+        const noticeText = searchFailureText(status, found?.reason);
+        let freshAccount = null;
+        try {
+          freshAccount = await getUserByChatId(chatId);
+        } catch {
+          freshAccount = null;
+        }
+        const account = freshAccount || user;
+        const noticeMessage = {
+          role: "assistant", content: noticeText, result_model: CFG.model,
+          elapsed_ms: Date.now() - startedAt, tokens_in: 0, tokens_out: 0, units: 0, cost_usd: 0,
+        };
+        let saved;
+        try {
+          saved = await finishRequest(job, {
+            conversationId, title, source: newConversation?.source,
+            messages: [userMessage, noticeMessage], imageCost: 0,
+            expected: Object.fromEntries(usageFields.map((key) => [key, account[key] ?? null])),
+            usage: {}, signal,
+          });
+        } catch {
+          return failSearch(signal?.aborted ? "CANCELLED" : "SAVE",
+            signal?.aborted ? "Ответ остановлен." : "Не удалось подтвердить сохранение. Повтори запрос.");
+        }
+        if (saved?.error) {
+          return failSearch(saved.error, saved.error === "CANCELLED" ? "Ответ остановлен." : "Не удалось сохранить ответ. Попробуй ещё раз.");
+        }
+        send("meta", { conversation_id: saved.conversation_id, title: saved.title });
+        send("delta", { text: noticeText });
+        send("done", {
+          ...saved, state: computeState(account), failed: false, text_saved: true,
+          model: CFG.model, elapsed_ms: Date.now() - startedAt,
+          web_search: true, search_status: status, sources: [],
+        });
+        return { ok: true };
+      }
+
+      const block = buildSourcesPromptBlock(found.sources, { maxTokens: SOURCES_MAX_TOKENS });
+      const messages = [
+        { role: "system", content: searchSystemPrompt(block.text) },
+        { role: "user", content: message },
+      ];
+      const maxTokens = completionTokenBudget(messages, false, budgetBefore.units, null);
+      if (maxTokens < minimum) {
+        void logLimitHit(chatId, budgetBefore.reason);
+        const error = limitError(budgetBefore.reason, computeState(user));
+        send("error", { ...error, message: error.error });
+        send("done", { failed: true });
+        return { ok: false };
+      }
+
+      let result;
+      try {
+        result = await streamCompletion({
+          apiKey,
+          messages,
+          allowFiles: false,
+          tools: null,
+          maxTokens,
+          signal: AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(CFG.timeoutMs)]),
+          onText: () => {},
+        });
+      } catch (error) {
+        if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+        console.error("assistant web search model error", { name: error?.name, status: error?.status });
+        return failSearch("UPSTREAM", "Модель не смогла подготовить ответ по источникам. Попробуй ещё раз или отправь вопрос без поиска.");
+      }
+
+      let tokensIn = 0;
+      let tokensOut = 0;
+      if (result.usage) {
+        tokensIn = Number(result.usage.prompt_tokens) || 0;
+        tokensOut = Number(result.usage.completion_tokens) || 0;
+      } else {
+        tokensIn = estimateTokens(messages);
+        tokensOut = estimateTokens(result.text || "");
+      }
+      const units = tokensIn + tokensOut * CFG.outWeight;
+      const costUsd = Number(((tokensIn * CFG.priceIn + tokensOut * CFG.priceOut) / 1e6).toFixed(6));
+
+      if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+      const finalized = finalizeSearchAnswer(result.text, found.sources);
+      if (!finalized.text.trim()) {
+        return failSearch("EMPTY_RESPONSE", "Ассистент вернул пустой ответ. Попробуй ещё раз.");
+      }
+
+      let fresh;
+      try {
+        fresh = await getUserByChatId(chatId);
+      } catch {
+        fresh = null;
+      }
+      if (!fresh) return failSearch("SAVE", "Не удалось проверить баланс и сохранить ответ.");
+      const freshState = computeState(fresh);
+      const available = remainingBudget(fresh, freshState);
+      if (units > 0 && (freshState.blocked || units > available.units)) {
+        const reason = freshState.block_reason || available.reason;
+        void logLimitHit(chatId, reason);
+        send("error", { ...limitError(reason, freshState), message: limitError(reason, freshState).error });
+        send("done", { failed: true });
+        return { ok: false };
+      }
+
+      const usage = units > 0 ? usageUpdateFor(fresh, freshState.tier, units, Date.now()) : {};
+      const responseMessage = {
+        role: "assistant", content: finalized.text, result_model: CFG.model,
+        elapsed_ms: Date.now() - startedAt, tokens_in: tokensIn, tokens_out: tokensOut, units, cost_usd: costUsd,
+      };
+
+      let saved;
+      try {
+        saved = await finishRequest(job, {
+          conversationId, title, source: newConversation?.source,
+          messages: [userMessage, responseMessage], imageCost: 0,
+          expected: Object.fromEntries(usageFields.map((key) => [key, fresh[key] ?? null])),
+          usage, signal,
+        });
+      } catch {
+        return failSearch(signal?.aborted ? "CANCELLED" : "SAVE",
+          signal?.aborted ? "Ответ остановлен." : "Не удалось подтвердить сохранение. Повтори запрос, чтобы проверить результат.");
+      }
+      if (saved.error) {
+        return failSearch(saved.error, saved.error === "CANCELLED" ? "Ответ остановлен." : "Не удалось сохранить ответ. Проверь баланс и попробуй снова.");
+      }
+
+      if (budget.day === mskToday()) budget.spent += costUsd;
+      const nextState = computeState({ ...fresh, ...usage });
+      if (nextState.blocked && !freshState.blocked) void logLimitHit(chatId, nextState.block_reason);
+      send("meta", { conversation_id: saved.conversation_id, title: saved.title });
+      send("delta", { text: finalized.text });
+      send("done", {
+        ...saved, state: nextState, failed: false, text_saved: Boolean(finalized.text.trim()),
+        model: CFG.model, elapsed_ms: Date.now() - startedAt,
+        web_search: true, search_status: "ok", sources: finalized.sources,
+      });
+      return { ok: true };
+    } catch (error) {
+      console.error("assistant web search turn error", { name: error?.name });
+      if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+      return failSearch("SERVER", "Не получилось завершить поиск. Попробуй ещё раз или отправь вопрос без поиска.");
+    }
+  }
+
   app.post("/api/assistant/requests/:id/cancel", requireChatId, needDb, async (req, res) => {
     if (!uuid.test(req.params.id)) return res.sendStatus(400);
     const { error } = await supabase.rpc("assistant_cancel_request", { p_user: req.chatId, p_request: req.params.id });
@@ -1503,6 +1721,27 @@ export function registerAssistantRoutes(app, deps) {
   app.post("/api/assistant/chat", requireChatId, needDb, async (req, res) => {
     const imageOptions = parseAssistantImageOptions(req.body?.image_options);
     if (imageOptions === null) return res.status(400).json({ code: "INVALID_IMAGE_OPTIONS", error: "Выбери доступные модель и формат изображения." });
+    const rawWebSearch = req.body?.web_search;
+    if (rawWebSearch !== undefined && typeof rawWebSearch !== "boolean") {
+      return res.status(400).json({ code: "INVALID_WEB_SEARCH", error: "Параметр web_search должен быть булевым." });
+    }
+    const webSearchRequested = rawWebSearch === true;
+    const imagePaths = (Array.isArray(req.body?.image_paths) ? req.body.image_paths : [])
+      .filter((p) => typeof p === "string" && p)
+      .map(images.toPath);
+    const filePaths = (Array.isArray(req.body?.file_paths) ? req.body.file_paths : []).filter(
+      (p) => typeof p === "string" && p
+    );
+    if (webSearchRequested) {
+      if (!nanoWebSearchEnabled() || typeof searchWebForWeb !== "function") {
+        return res.status(403).json({ code: "WEB_SEARCH_DISABLED", error: "Поиск в интернете сейчас выключен. Отправь сообщение без поиска." });
+      }
+      if (imagePaths.length || filePaths.length ||
+        (Array.isArray(req.body?.image_paths) && req.body.image_paths.length) ||
+        (Array.isArray(req.body?.file_paths) && req.body.file_paths.length)) {
+        return res.status(400).json({ code: "WEB_SEARCH_ATTACHMENTS", error: "Поиск в интернете работает без фото и файлов. Убери вложения или отправь без поиска." });
+      }
+    }
     let streamOpen = false;
     const send = (event, data) => {
       if (!streamOpen || res.writableEnded) return;
@@ -1519,19 +1758,17 @@ export function registerAssistantRoutes(app, deps) {
         {
           chatId: req.chatId,
           message: String(req.body?.message || "").trim(),
-          imagePaths: (Array.isArray(req.body?.image_paths) ? req.body.image_paths : [])
-            .filter((p) => typeof p === "string" && p)
-            .map(images.toPath),
-          filePaths: (Array.isArray(req.body?.file_paths) ? req.body.file_paths : []).filter(
-            (p) => typeof p === "string" && p
-          ),
+          imagePaths,
+          filePaths,
           conversationId: Number(req.body?.conversation_id) || null,
           requestId: req.body?.request_id,
           imageOptions,
+          webSearch: webSearchRequested,
         },
         {
           signal: controller.signal,
           allowFiles: true,
+          allowWebSearch: webSearchRequested,
           send,
           onOpen: () => {
             res.status(200);
