@@ -75,7 +75,7 @@ const TIERS = {
 /** Флаг читается на каждом запросе: рубильник без правок кода. */
 const enforceLimit = () => str("ASSISTANT_ENFORCE_LIMIT", "true") !== "false";
 
-/** Отдельный рубильник поиска для веб-ассистента сайта (по умолчанию выключен). */
+/** Отдельный рубильник поиска для веб-ассистента сайта (по умолчанию выключен). Доступ — всем платным пользователям. */
 const nanoWebSearchEnabled = () => str("WEB_SEARCH_NANO_WEB_ENABLED", "false") === "true";
 
 /** Сколько фото юзер может прикрепить к сообщению (как на обычной генерации). */
@@ -944,13 +944,14 @@ export function registerAssistantRoutes(app, deps) {
     try {
       const user = await loadUser(req.chatId);
       if (!user) return res.status(401).json({ error: "Пользователь не найден" });
+      const st = computeState(user);
       return res.json({
-        state: computeState(user),
+        state: st,
         balance: balanceOf(user),
         model_label: CFG.modelLabel,
         username: usernameOf(user), // для приветствия в новом чате
         image_ttl_days: CFG.imageTtlDays,
-        web_search_enabled: nanoWebSearchEnabled() && typeof searchWebForWeb === "function",
+        web_search_enabled: nanoWebSearchEnabled(req.chatId) && typeof searchWebForWeb === "function" && Boolean(st.tier),
       });
     } catch (error) {
       console.error("assistant state error", error);
@@ -1272,6 +1273,11 @@ export function registerAssistantRoutes(app, deps) {
           state,
         });
       }
+      if (webSearch === true) {
+        if (!isSearchTurn || !nanoWebSearchEnabled(chatId)) {
+          return reject(403, { code: "WEB_SEARCH_DISABLED", error: "Поиск в интернете сейчас выключен. Отправь сообщение без поиска." });
+        }
+      }
 
       // Диалог: свой или новый (newConversation — доп. поля новой строки, напр. source)
       let title = null;
@@ -1323,6 +1329,9 @@ export function registerAssistantRoutes(app, deps) {
       if (modelContext && completionTokenBudget(modelContext.messages, isSearchTurn ? false : allowFiles, budgetBefore.units) < minimum) {
         void logLimitHit(chatId, budgetBefore.reason);
         return reject(403, limitError(budgetBefore.reason, state));
+      }
+      if (isSearchTurn && !state.tier) {
+        return reject(403, { code: "WEB_SEARCH_PAID_ONLY", error: "Поиск в интернете доступен на платных тарифах." });
       }
       onOpen();
       if (isSearchTurn) {
@@ -1541,14 +1550,61 @@ export function registerAssistantRoutes(app, deps) {
     chatId, message, user, userMessage, conversationId, title, newConversation,
     requestId, budgetBefore, job, signal, send, startedAt, minimum, limitError,
   }) {
-    const failSearch = (code, message, extra = {}) => {
+    let preCreatedConvId = null;
+    let wasNewConversation = false;
+    const posInt = (v, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+    };
+    const sessionLimit = posInt(str("WEB_SEARCH_NANO_SESSION_LIMIT", "3"), 3);
+
+    const cleanupEmptyConversation = async () => {
+      if (preCreatedConvId === null) return;
+      const id = preCreatedConvId;
+      preCreatedConvId = null;
+      try {
+        await supabase.from("assistant_conversations").delete().eq("id", id).eq("user_id", String(chatId));
+      } catch (e) {
+        console.error("assistant precreated conversation cleanup failed", e?.code || e?.name);
+      }
+    };
+
+    const failSearch = async (code, message, extra = {}) => {
+      await cleanupEmptyConversation();
       send("error", { code, message, image: false, ...extra });
       send("done", { failed: true });
       return { ok: false };
     };
 
     try {
-      if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+      if (signal?.aborted) return await failSearch("CANCELLED", "Ответ остановлен.");
+
+      // Сессия поиска = диалог (conversation_id). Для нового чата создаём диалог до поиска,
+      // чтобы счётчик 3/сессию жил на сервере и переживал перезагрузку страницы (?c=<id>).
+      if (conversationId == null) {
+        const nowIso = new Date().toISOString();
+        const { data: createdConv, error: convError } = await supabase
+          .from("assistant_conversations")
+          .insert({
+            user_id: String(chatId),
+            title: title || message.slice(0, 40),
+            source: newConversation?.source || "web",
+            created_at: nowIso,
+            updated_at: nowIso,
+          })
+          .select("id, title")
+          .limit(1)
+          .maybeSingle();
+        if (convError || !createdConv?.id) {
+          return await failSearch("SAVE", "Не удалось создать чат для поиска. Попробуй ещё раз.");
+        }
+        conversationId = Number(createdConv.id) || createdConv.id;
+        title = createdConv.title || title;
+        preCreatedConvId = conversationId;
+        wasNewConversation = true;
+      }
+      send("meta", { conversation_id: conversationId, title });
+
       send("search_status", { status: "searching", text: "Ищу источники…" });
 
       let found;
@@ -1557,14 +1613,18 @@ export function registerAssistantRoutes(app, deps) {
           query: message,
           requestId,
           project: "nano-banana",
-          userKey: String(chatId),
+          userKey: `conv:${conversationId}`,
+          subjectScope: "session",
+          userLimit: sessionLimit,
+          projectLimit: 0,
+          globalLimit: 0,
           signal: signal || undefined,
         });
       } catch {
         found = { status: "unavailable", sources: [], reason: signal?.aborted ? "cancelled" : "adapter_error" };
       }
 
-      if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+      if (signal?.aborted) return await failSearch("CANCELLED", "Ответ остановлен.");
 
       if (!found || found.status !== "ok" || !Array.isArray(found.sources) || !found.sources.length) {
         const status = typeof found?.status === "string" ? found.status : "unavailable";
@@ -1589,16 +1649,17 @@ export function registerAssistantRoutes(app, deps) {
             usage: {}, signal,
           });
         } catch {
-          return failSearch(signal?.aborted ? "CANCELLED" : "SAVE",
+          return await failSearch(signal?.aborted ? "CANCELLED" : "SAVE",
             signal?.aborted ? "Ответ остановлен." : "Не удалось подтвердить сохранение. Повтори запрос.");
         }
         if (saved?.error) {
-          return failSearch(saved.error, saved.error === "CANCELLED" ? "Ответ остановлен." : "Не удалось сохранить ответ. Попробуй ещё раз.");
+          return await failSearch(saved.error, saved.error === "CANCELLED" ? "Ответ остановлен." : "Не удалось сохранить ответ. Попробуй ещё раз.");
         }
+        preCreatedConvId = null;
         send("meta", { conversation_id: saved.conversation_id, title: saved.title });
         send("delta", { text: noticeText });
         send("done", {
-          ...saved, state: computeState(account), failed: false, text_saved: true,
+          ...saved, created: wasNewConversation, state: computeState(account), failed: false, text_saved: true,
           model: CFG.model, elapsed_ms: Date.now() - startedAt,
           web_search: true, search_status: status, sources: [],
         });
@@ -1612,6 +1673,7 @@ export function registerAssistantRoutes(app, deps) {
       ];
       const maxTokens = completionTokenBudget(messages, false, budgetBefore.units, null);
       if (maxTokens < minimum) {
+        await cleanupEmptyConversation();
         void logLimitHit(chatId, budgetBefore.reason);
         const error = limitError(budgetBefore.reason, computeState(user));
         send("error", { ...error, message: error.error });
@@ -1631,9 +1693,9 @@ export function registerAssistantRoutes(app, deps) {
           onText: () => {},
         });
       } catch (error) {
-        if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+        if (signal?.aborted) return await failSearch("CANCELLED", "Ответ остановлен.");
         console.error("assistant web search model error", { name: error?.name, status: error?.status });
-        return failSearch("UPSTREAM", "Модель не смогла подготовить ответ по источникам. Попробуй ещё раз или отправь вопрос без поиска.");
+        return await failSearch("UPSTREAM", "Модель не смогла подготовить ответ по источникам. Попробуй ещё раз или отправь вопрос без поиска.");
       }
 
       let tokensIn = 0;
@@ -1648,10 +1710,10 @@ export function registerAssistantRoutes(app, deps) {
       const units = tokensIn + tokensOut * CFG.outWeight;
       const costUsd = Number(((tokensIn * CFG.priceIn + tokensOut * CFG.priceOut) / 1e6).toFixed(6));
 
-      if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
+      if (signal?.aborted) return await failSearch("CANCELLED", "Ответ остановлен.");
       const finalized = finalizeSearchAnswer(result.text, found.sources);
       if (!finalized.text.trim()) {
-        return failSearch("EMPTY_RESPONSE", "Ассистент вернул пустой ответ. Попробуй ещё раз.");
+        return await failSearch("EMPTY_RESPONSE", "Ассистент вернул пустой ответ. Попробуй ещё раз.");
       }
 
       let fresh;
@@ -1660,7 +1722,7 @@ export function registerAssistantRoutes(app, deps) {
       } catch {
         fresh = null;
       }
-      if (!fresh) return failSearch("SAVE", "Не удалось проверить баланс и сохранить ответ.");
+      if (!fresh) return await failSearch("SAVE", "Не удалось проверить баланс и сохранить ответ.");
       const freshState = computeState(fresh);
       const available = remainingBudget(fresh, freshState);
       if (units > 0 && (freshState.blocked || units > available.units)) {
@@ -1686,28 +1748,29 @@ export function registerAssistantRoutes(app, deps) {
           usage, signal,
         });
       } catch {
-        return failSearch(signal?.aborted ? "CANCELLED" : "SAVE",
+        return await failSearch(signal?.aborted ? "CANCELLED" : "SAVE",
           signal?.aborted ? "Ответ остановлен." : "Не удалось подтвердить сохранение. Повтори запрос, чтобы проверить результат.");
       }
       if (saved.error) {
-        return failSearch(saved.error, saved.error === "CANCELLED" ? "Ответ остановлен." : "Не удалось сохранить ответ. Проверь баланс и попробуй снова.");
+        return await failSearch(saved.error, saved.error === "CANCELLED" ? "Ответ остановлен." : "Не удалось сохранить ответ. Проверь баланс и попробуй снова.");
       }
 
+      preCreatedConvId = null;
       if (budget.day === mskToday()) budget.spent += costUsd;
       const nextState = computeState({ ...fresh, ...usage });
       if (nextState.blocked && !freshState.blocked) void logLimitHit(chatId, nextState.block_reason);
       send("meta", { conversation_id: saved.conversation_id, title: saved.title });
       send("delta", { text: finalized.text });
       send("done", {
-        ...saved, state: nextState, failed: false, text_saved: Boolean(finalized.text.trim()),
+        ...saved, created: wasNewConversation, state: nextState, failed: false, text_saved: Boolean(finalized.text.trim()),
         model: CFG.model, elapsed_ms: Date.now() - startedAt,
         web_search: true, search_status: "ok", sources: finalized.sources,
       });
       return { ok: true };
     } catch (error) {
       console.error("assistant web search turn error", { name: error?.name });
-      if (signal?.aborted) return failSearch("CANCELLED", "Ответ остановлен.");
-      return failSearch("SERVER", "Не получилось завершить поиск. Попробуй ещё раз или отправь вопрос без поиска.");
+      if (signal?.aborted) return await failSearch("CANCELLED", "Ответ остановлен.");
+      return await failSearch("SERVER", "Не получилось завершить поиск. Попробуй ещё раз или отправь вопрос без поиска.");
     }
   }
 
@@ -1733,7 +1796,7 @@ export function registerAssistantRoutes(app, deps) {
       (p) => typeof p === "string" && p
     );
     if (webSearchRequested) {
-      if (!nanoWebSearchEnabled() || typeof searchWebForWeb !== "function") {
+      if (!nanoWebSearchEnabled(req.chatId) || typeof searchWebForWeb !== "function") {
         return res.status(403).json({ code: "WEB_SEARCH_DISABLED", error: "Поиск в интернете сейчас выключен. Отправь сообщение без поиска." });
       }
       if (imagePaths.length || filePaths.length ||

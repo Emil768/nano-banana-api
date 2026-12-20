@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import { SEARCH_STATUSES } from "./web-search.js";
 
 export const INTERNAL_WEB_SEARCH_PATH = "/api/internal/web-search";
+export const INTERNAL_WEB_SEARCH_STATS_PATH = "/api/internal/web-search/stats";
 export const INTERNAL_WEB_SEARCH_HEADER = "x-web-search-key";
 
 const safeEq = (expected, provided) => {
@@ -43,6 +44,10 @@ export function registerWebSearchInternalRoute(app, deps = {}) {
     deps.secret !== undefined
       ? String(deps.secret || "")
       : String(process.env.WEB_SEARCH_N8N_INTERNAL_SECRET || "").trim();
+  const getStatsSecret = () =>
+    deps.statsSecret !== undefined
+      ? String(deps.statsSecret || "")
+      : String(process.env.WEB_SEARCH_STATS_SECRET || "").trim() || getSecret();
   const isEntryEnabled = () => {
     if (typeof deps.isEntryEnabled === "function") return Boolean(deps.isEntryEnabled());
     if (deps.isEntryEnabled !== undefined) return Boolean(deps.isEntryEnabled);
@@ -69,8 +74,8 @@ export function registerWebSearchInternalRoute(app, deps = {}) {
     return next();
   };
 
-  const auth = (req, res, next) => {
-    const expected = getSecret();
+  const makeAuth = (secretGetter) => (req, res, next) => {
+    const expected = secretGetter();
     if (!expected) {
       return res.status(503).json({ status: "unavailable", sources: [], reason: "not_configured" });
     }
@@ -80,6 +85,8 @@ export function registerWebSearchInternalRoute(app, deps = {}) {
     }
     return next();
   };
+  const auth = makeAuth(getSecret);
+  const statsAuth = makeAuth(getStatsSecret);
 
   const jsonError = (err, _req, res, next) => {
     if (res.headersSent) return next(err);
@@ -143,6 +150,7 @@ export function registerWebSearchInternalRoute(app, deps = {}) {
       return res.status(200).json({
         status,
         sources: status === "ok" ? cleanSourcesForResponse(out.sources) : [],
+        latency_ms: Math.max(0, Math.round(Number(out?.latencyMs) || 0)),
         ...(reason ? { reason } : {}),
       });
     } catch {
@@ -151,6 +159,48 @@ export function registerWebSearchInternalRoute(app, deps = {}) {
       res.off("close", onClose);
     }
   };
+
+  const statsGuard = (req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    res.set("X-Content-Type-Options", "nosniff");
+    res.removeHeader("Access-Control-Allow-Origin");
+    res.removeHeader("Access-Control-Allow-Credentials");
+    res.removeHeader("Access-Control-Allow-Headers");
+    res.removeHeader("Access-Control-Allow-Methods");
+    if (req.get("Origin") || req.get("Sec-Fetch-Site")) {
+      return res.status(403).json({ error: "browser_forbidden" });
+    }
+    if (req.method !== "GET") {
+      res.set("Allow", "GET");
+      return res.status(405).json({ error: "method_not_allowed" });
+    }
+    return next();
+  };
+
+  const statsHandler = async (req, res) => {
+    let projectFilter = null;
+    if (req.query?.project !== undefined) {
+      const p = String(req.query.project);
+      if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(p)) {
+        return res.status(400).json({ error: "invalid_project" });
+      }
+      projectFilter = p;
+    }
+    if (typeof searchWebImpl?.getProjectStats !== "function") {
+      return res.status(503).json({ error: "stats_unavailable", projects: [] });
+    }
+    const out = await searchWebImpl.getProjectStats({ project: projectFilter });
+    if (out?.error) return res.status(503).json({ error: String(out.error), projects: [] });
+    return res.status(200).json({
+      generated_at: new Date().toISOString(),
+      currency: "RUB",
+      scope: "search_provider_only",
+      excludes: ["laozhang_llm_tokens"],
+      projects: Array.isArray(out?.rows) ? out.rows : [],
+    });
+  };
+
+  app.all(INTERNAL_WEB_SEARCH_STATS_PATH, statsGuard, statsAuth, statsHandler);
 
   app.all(
     INTERNAL_WEB_SEARCH_PATH,

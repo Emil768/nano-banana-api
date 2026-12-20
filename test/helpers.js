@@ -250,24 +250,99 @@ export function createFakeSupabase() {
         else qRows.push({ scope, bucket, count: 1 });
       };
       const day = new Date().toLocaleDateString("en-CA", { timeZone: "Europe/Moscow" });
-      const uBucket = `${args.p_project}:${args.p_subject_hash}:${day}`;
+      const sessionMode = args.p_subject_scope === "session";
+      const projectDayMode = args.p_project_scope === "day";
+      const uScope = sessionMode ? "user_session" : "user_day";
+      const pScope = projectDayMode ? "project_day" : "project_total";
+      const uBucket = sessionMode
+        ? `${args.p_project}:${args.p_subject_hash}`
+        : `${args.p_project}:${args.p_subject_hash}:${day}`;
+      const pBucket = projectDayMode ? `${args.p_project}:${day}` : args.p_project;
+      const globalLimit = Number(args.p_global_total_limit);
       if (tables.web_search_attempts.some((r) => r.project === args.p_project && r.request_id === args.p_request_id)) {
         return { data: { allowed: false, reason: "duplicate_request" }, error: null };
       }
-      if (getCount("user_day", uBucket) >= args.p_user_daily_limit) {
-        return { data: { allowed: false, reason: "quota_user_daily" }, error: null };
+      if (getCount(uScope, uBucket) >= args.p_user_daily_limit) {
+        return { data: { allowed: false, reason: sessionMode ? "quota_user_session" : "quota_user_daily" }, error: null };
       }
-      if (getCount("project_total", args.p_project) >= args.p_project_total_limit) {
-        return { data: { allowed: false, reason: "quota_project_total" }, error: null };
+      const projectLimit = Number(args.p_project_total_limit);
+      if (projectLimit > 0 && getCount(pScope, pBucket) >= projectLimit) {
+        return { data: { allowed: false, reason: projectDayMode ? "quota_project_day" : "quota_project_total" }, error: null };
       }
-      if (getCount("global_total", "pilot") >= args.p_global_total_limit) {
+      if (globalLimit > 0 && getCount("global_total", "pilot") >= globalLimit) {
         return { data: { allowed: false, reason: "quota_total" }, error: null };
       }
-      bump("user_day", uBucket);
-      bump("project_total", args.p_project);
-      bump("global_total", "pilot");
-      tables.web_search_attempts.push({ project: args.p_project, request_id: args.p_request_id });
+      bump(uScope, uBucket);
+      if (projectLimit > 0) bump(pScope, pBucket);
+      if (globalLimit > 0) bump("global_total", "pilot");
+      tables.web_search_attempts.push({
+        project: args.p_project,
+        request_id: args.p_request_id,
+        created_at: nowIso(),
+        status: null,
+        latency_ms: null,
+        sources_count: 0,
+        provider_called: false,
+        cost_rub: 0,
+        tariff_bucket: null,
+        finished_at: null,
+      });
       return { data: { allowed: true, reason: "ok" }, error: null };
+    }
+
+    if (name === "web_search_record_result") {
+      const row = tables.web_search_attempts.find(
+        (r) => r.project === args.p_project && r.request_id === args.p_request_id
+      );
+      if (row && row.finished_at == null) {
+        row.status = args.p_status;
+        row.latency_ms = args.p_latency_ms == null ? null : Math.max(0, args.p_latency_ms);
+        row.sources_count = Math.max(0, Number(args.p_sources_count) || 0);
+        row.provider_called = Boolean(args.p_provider_called);
+        row.cost_rub = Math.max(0, Number(args.p_cost_rub) || 0);
+        row.tariff_bucket = args.p_tariff_bucket ?? null;
+        row.finished_at = nowIso();
+      }
+      return { data: { ok: true }, error: null };
+    }
+
+    if (name === "web_search_project_stats") {
+      const list = tables.web_search_attempts.filter(
+        (r) => !args.p_project || r.project === args.p_project
+      );
+      const projects = [...new Set(list.map((r) => r.project))].sort();
+      const p95 = (vals) => {
+        if (!vals.length) return null;
+        const s = [...vals].sort((a, b) => a - b);
+        const rank = 0.95 * (s.length - 1);
+        const lo = Math.floor(rank);
+        const hi = Math.ceil(rank);
+        return Math.round((s[lo] + (rank - lo) * (s[hi] - s[lo])) * 10) / 10;
+      };
+      const data = projects.map((project) => {
+        const rows = list.filter((r) => r.project === project);
+        const latAll = rows.filter((r) => r.provider_called && r.latency_ms != null).map((r) => r.latency_ms);
+        const latOk = rows
+          .filter((r) => r.provider_called && r.status !== "timeout" && r.latency_ms != null)
+          .map((r) => r.latency_ms);
+        const cnt = (st) => rows.filter((r) => r.status === st).length;
+        return {
+          project,
+          attempts: rows.length,
+          provider_calls: rows.filter((r) => r.provider_called).length,
+          unfinished_count: rows.filter((r) => r.status == null).length,
+          ok_count: cnt("ok"),
+          empty_count: cnt("empty"),
+          timeout_count: cnt("timeout"),
+          rate_limited_count: cnt("rate_limited"),
+          unavailable_count: cnt("unavailable"),
+          blocked_count: cnt("blocked"),
+          avg_latency_ms: latAll.length ? Math.round((latAll.reduce((a, b) => a + b, 0) / latAll.length) * 10) / 10 : null,
+          p95_latency_ms: p95(latOk),
+          cost_rub: Number(rows.reduce((s, r) => s + Number(r.cost_rub || 0), 0).toFixed(4)),
+        };
+      });
+      return { data, error: null };
     }
 
     return { data: null, error: { message: `unknown rpc: ${name}` } };

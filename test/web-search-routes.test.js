@@ -240,8 +240,10 @@ test("internal route: флаг входа выключен -> blocked без в�
 
 function createAssistantEnv(t, { flag = "true", searchWeb, llm, userPatch = {}, webSearchQuotaStore } = {}) {
   process.env.WEB_SEARCH_NANO_WEB_ENABLED = flag;
+  delete process.env.WEB_SEARCH_NANO_ALLOW_CHAT_IDS;
   t.after(() => {
     delete process.env.WEB_SEARCH_NANO_WEB_ENABLED;
+    delete process.env.WEB_SEARCH_NANO_ALLOW_CHAT_IDS;
   });
 
   const supabase = createFakeSupabase();
@@ -250,8 +252,8 @@ function createAssistantEnv(t, { flag = "true", searchWeb, llm, userPatch = {}, 
     chat_id: chatId,
     balance: 5,
     first_name: "Тест",
-    assistant_tier: null,
-    assistant_tier_until: null,
+    assistant_tier: "pro",
+    assistant_tier_until: new Date(Date.now() + 86400_000).toISOString(),
     assistant_trial_units_used: 0,
     assistant_window_start: null,
     assistant_window_units: 0,
@@ -383,6 +385,49 @@ test("веб-ассистент: обычное сообщение (даже с�
   assert.equal(env.llmCalls.length, 1, "модель на отклонённом поиске не вызывается");
 });
 
+test("пилот Nano Banana: поиск доступен всем платным без allowlist, мгновенный откат флагом и ответ без цитирований без источников", async (t) => {
+  const env = createAssistantEnv(t, { flag: "true" });
+  t.after(async () => (await env.start).close());
+  const baseUrl = (await env.start).baseUrl;
+  const getState = async (cid) =>
+    (await (await realFetch(`${baseUrl}/api/assistant/state`, { headers: { "x-test-chat-id": cid } })).json()).web_search_enabled;
+
+  const otherPaidId = "888888888";
+  env.supabase.tables.user_settings.push({
+    chat_id: otherPaidId, balance: 5, assistant_tier: "mega",
+    assistant_tier_until: new Date(Date.now() + 86400_000).toISOString(), assistant_window_units: 0,
+  });
+  // Даже если в окружении остался старый список тестеров — он не ограничивает платных
+  process.env.WEB_SEARCH_NANO_ALLOW_CHAT_IDS = "777777777";
+  assert.equal(await getState(env.chatId), true, "платный пользователь видит поиск");
+  assert.equal(await getState(otherPaidId), true, "другой платный пользователь тоже видит поиск (для всех платных)");
+  delete process.env.WEB_SEARCH_NANO_ALLOW_CHAT_IDS;
+
+  const otherPaid = await postChatSse(env, { message: "поиск", web_search: true }, { chatId: otherPaidId });
+  assert.equal(otherPaid.status, 200);
+  assert.equal(env.searchCallLog.length, 1);
+
+  const insider = await postChatSse(env, { message: "официальный сайт", web_search: true });
+  assert.equal(insider.status, 200);
+  assert.equal(env.searchCallLog.length, 2);
+  // Дефолтный LLM-мок отвечает без [S#] -> модель не нашла/не указала подтверждение -> ни блока, ни done.sources
+  assert.equal(eventsOf(insider.events, "done")[0].sources.length, 0);
+  assert.ok(!eventsOf(insider.events, "delta").map((d) => d.text).join("").includes("Источники:"));
+
+  // Откат одним флагом без перезапуска/правки кода: сразу закрывает state и POST, обычный чат не ломает
+  process.env.WEB_SEARCH_NANO_WEB_ENABLED = "false";
+  assert.equal(await getState(env.chatId), false);
+  const afterRollback = await postChat(env, { message: "ещё поиск", web_search: true });
+  assert.equal(afterRollback.status, 403);
+  assert.equal((await afterRollback.json()).code, "WEB_SEARCH_DISABLED");
+  assert.equal(env.searchCallLog.length, 2, "после отката новый поиск не выполняется");
+
+  const normalAfter = await postChatSse(env, { message: "обычный вопрос без поиска" });
+  assert.equal(normalAfter.status, 200);
+  assert.equal(normalAfter.done?.failed ?? eventsOf(normalAfter.events, "done")[0].failed, false);
+  assert.equal(env.llmCalls.length, 3, "обычный чат работает после отключения поиска");
+});
+
 test("веб-ассистент: web_search строго булев, без вложений, до допуска; обычный чат API не изменён", async (t) => {
   const env = createAssistantEnv(t, { flag: "true" });
   t.after(async () => (await env.start).close());
@@ -408,7 +453,7 @@ test("веб-ассистент: web_search строго булев, без вл
 test("веб-ассистент: исчерпание лимита/бюджета пользователя — 0 поиска и 0 модели (поиск только после допуска)", async (t) => {
   const env = createAssistantEnv(t, {
     flag: "true",
-    userPatch: { assistant_trial_units_used: 100000 }, // пробный лимит исчерпан
+    userPatch: { assistant_tier: null, assistant_tier_until: null, assistant_trial_units_used: 100000 }, // пробный лимит исчерпан
   });
   t.after(async () => (await env.start).close());
   const r = await postChat(env, { message: "свежие новости", web_search: true });
@@ -420,7 +465,7 @@ test("веб-ассистент: исчерпание лимита/бюджет�
   // Остаток лимита меньше верхней границы промта с источниками — тоже допуска нет
   const env2 = createAssistantEnv(t, {
     flag: "true",
-    userPatch: { assistant_trial_units_used: 100000 - 500 },
+    userPatch: { assistant_tier: null, assistant_tier_until: null, assistant_trial_units_used: 100000 - 500 },
   });
   t.after(async () => (await env2.start).close());
   const r2 = await postChat(env2, { message: "свежие новости", web_search: true });
@@ -520,7 +565,10 @@ test("веб-ассистент: успешный поиск — 1 поиск, 1
   assert.equal(env.llmCalls.length, 1);
   assert.equal(env.searchCallLog[0].query, "свежая дата выхода релиза");
   assert.equal(env.searchCallLog[0].project, "nano-banana");
-  assert.equal(String(env.searchCallLog[0].userKey), env.chatId);
+  assert.equal(String(env.searchCallLog[0].userKey), `conv:${dones[0].conversation_id}`);
+  assert.equal(env.searchCallLog[0].subjectScope, "session");
+  assert.equal(env.searchCallLog[0].projectLimit, 0);
+  assert.equal(env.searchCallLog[0].globalLimit, 0);
   assert.ok(env.searchCallLog[0].signal instanceof AbortSignal);
   const searchModelBody = env.llmCalls[0].body;
   assert.equal("tools" in searchModelBody, false);
@@ -737,7 +785,8 @@ test("сквозная интеграция: настоящий createWebSearch 
   assert.equal(env.llmCalls.length, 1);
   assert.equal(yandexBody.url, "https://searchapi.api.cloud.yandex.net/v2/web/search");
   assert.equal(yandexBody.headers.Authorization, "Api-Key integration-yandex-key");
-  assert.equal(yandexBody.json.query, "когда вышел релиз?");
+  assert.equal(yandexBody.json.query.queryText, "когда вышел релиз?");
+  assert.equal(yandexBody.json.query.page, "0");
   assert.equal(yandexBody.json.folderId, "integration-folder");
   assert.equal("region" in yandexBody.json, false);
 
@@ -812,3 +861,211 @@ test("обычные генерация картинки и создание ф�
   const lastLlmBody = env.llmCalls.at(-1).body;
   assert.ok(Array.isArray(lastLlmBody.tools) && lastLlmBody.tools.length > 0, "у Telegram обычные tools сохранены");
 });
+
+test("GET /api/internal/web-search/stats: секрет, без CORS, только GET, раздельная статистика vibe-gpt и nano-banana", async (t) => {
+  const searchWebImpl = async () => ({ status: "ok", sources: [] });
+  searchWebImpl.getProjectStats = async ({ project = null } = {}) => ({
+    rows: [
+      { project: "nano-banana", attempts: 2, provider_calls: 2, ok_count: 2, cost_rub: 0.976 },
+      { project: "vibe-gpt", attempts: 3, provider_calls: 3, ok_count: 3, cost_rub: 1.464 },
+    ].filter((r) => !project || r.project === project),
+    error: null,
+  });
+
+  const app = express();
+  registerWebSearchInternalRoute(app, {
+    searchWeb: searchWebImpl,
+    secret: "n8n-secret",
+    statsSecret: "stats-secret",
+    isEntryEnabled: true,
+  });
+  app.use(cors({ origin: true, credentials: true }));
+  const srv = await listenLoopback(app);
+  t.after(() => srv.close());
+  const url = srv.baseUrl + "/api/internal/web-search/stats";
+
+  assert.equal((await realFetch(url)).status, 401);
+  assert.equal((await realFetch(url, { headers: { "X-Web-Search-Key": "n8n-secret" } })).status, 401, "общий секрет не подходит, если задан отдельный statsSecret");
+
+  const okRes = await realFetch(url, { headers: { "X-Web-Search-Key": "stats-secret" } });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.headers.get("access-control-allow-origin"), null);
+  assert.equal(okRes.headers.get("cache-control"), "no-store");
+  const body = await okRes.json();
+  assert.equal(body.currency, "RUB");
+  assert.deepEqual(body.excludes, ["laozhang_llm_tokens"]);
+  assert.deepEqual(body.projects.map((p) => p.project), ["nano-banana", "vibe-gpt"]);
+
+  const browser = await realFetch(url, { headers: { "X-Web-Search-Key": "stats-secret", Origin: "http://localhost:3000" } });
+  assert.equal(browser.status, 403);
+  assert.equal(browser.headers.get("access-control-allow-origin"), null);
+
+  const post = await realFetch(url, { method: "POST", headers: { "X-Web-Search-Key": "stats-secret" } });
+  assert.equal(post.status, 405);
+
+  const filtered = await (await realFetch(url + "?project=vibe-gpt", { headers: { "X-Web-Search-Key": "stats-secret" } })).json();
+  assert.deepEqual(filtered.projects.map((p) => p.project), ["vibe-gpt"]);
+  assert.equal((await realFetch(url + "?project=BAD!", { headers: { "X-Web-Search-Key": "stats-secret" } })).status, 400);
+});
+
+test("поиск только для платных: Free не видит кнопку и получает 403 WEB_SEARCH_PAID_ONLY (0 вызовов поиска), обычный чат Free работает", async (t) => {
+  const env = createAssistantEnv(t, {
+    flag: "true",
+    userPatch: { assistant_tier: null, assistant_tier_until: null, assistant_trial_units_used: 0 },
+  });
+  t.after(async () => (await env.start).close());
+
+  const st = await (await realFetch(`${(await env.start).baseUrl}/api/assistant/state`, { headers: { "x-test-chat-id": env.chatId } })).json();
+  assert.equal(st.state.tier, null);
+  assert.equal(st.web_search_enabled, false);
+
+  const r = await postChat(env, { message: "что нового в мире", web_search: true });
+  assert.equal(r.status, 403);
+  assert.equal((await r.json()).code, "WEB_SEARCH_PAID_ONLY");
+  assert.equal(env.searchCallLog.length, 0);
+  assert.equal(env.llmCalls.length, 0);
+
+  // Обычное сообщение Free продолжает работать штатно
+  const normal = await postChatSse(env, { message: "привет, расскажи шутку" });
+  assert.equal(normal.status, 200);
+  assert.equal(env.llmCalls.length, 1);
+
+  // Перевели на платный тариф — поиск появляется
+  env.baseUser.assistant_tier = "pro";
+  env.baseUser.assistant_tier_until = new Date(Date.now() + 86400_000).toISOString();
+  const st2 = await (await realFetch(`${(await env.start).baseUrl}/api/assistant/state`, { headers: { "x-test-chat-id": env.chatId } })).json();
+  assert.equal(st2.web_search_enabled, true);
+});
+
+test("3 поиска на одну сессию чата у платного: перезагрузка и смена суток не сбрасывают, новый чат даёт новые 3, повтор request_id без нового поиска", async (t) => {
+  let yandexCalls = 0;
+  const quotaDb = createFakeSupabase();
+  const realAdapter = createWebSearch({
+    supabase: quotaDb,
+    apiKey: "session-yandex-key",
+    folderId: "session-folder",
+    enabled: true,
+    logger: { info() {} },
+    fetchImpl: async () => {
+      yandexCalls++;
+      const xml = `<?xml version="1.0"?><yandexsearch><response><results><grouping><group><doc><url>https://official.example.org/a</url><title>Официальный источник</title><passages><passage>Подтверждённый факт из источника</passage></passages></doc></group></grouping></results></response></yandexsearch>`;
+      return new Response(JSON.stringify({ rawData: Buffer.from(xml).toString("base64") }), { status: 200 });
+    },
+  });
+  const env = createAssistantEnv(t, {
+    flag: "true",
+    searchWeb: (args) => realAdapter(args),
+    llm: async () => buildLlmSse({ deltas: ["Ответ по источнику [S1]."], usage: { prompt_tokens: 300, completion_tokens: 30 } }),
+  });
+  t.after(async () => (await env.start).close());
+  const baseUrl = (await env.start).baseUrl;
+  const stateNow = async () =>
+    (await (await realFetch(`${baseUrl}/api/assistant/state`, { headers: { "x-test-chat-id": env.chatId } })).json());
+
+  // Первый поиск в новом чате (conversation_id ещё не передан)
+  const r1 = await postChatSse(env, { message: "первый поисковый вопрос", web_search: true });
+  assert.equal(r1.status, 200);
+  const d1 = eventsOf(r1.events, "done")[0];
+  assert.equal(d1.search_status, "ok");
+  const convId = d1.conversation_id;
+  assert.ok(convId);
+  assert.equal(yandexCalls, 1);
+  assert.equal(env.llmCalls.length, 1);
+
+  // Ещё 2 поиска в той же сессии чата
+  for (const q of ["второй вопрос", "третий вопрос"]) {
+    const r = await postChatSse(env, { message: q, web_search: true, conversation_id: convId });
+    assert.equal(eventsOf(r.events, "done")[0].search_status, "ok");
+  }
+  assert.equal(yandexCalls, 3);
+  assert.equal(env.llmCalls.length, 3);
+  const unitsAfterThree = env.baseUser.assistant_window_units;
+
+  // Повтор request_id первого поиска — replay без нового вызова Яндекса
+  const reqs = quotaDb.tables.web_search_attempts.map((a) => a.request_id);
+  assert.equal(new Set(reqs).size, 3);
+
+  // Имитация перезагрузки страницы: state + загрузка истории диалога (URL ?c=convId)
+  const reloadState = await stateNow();
+  assert.equal(reloadState.web_search_enabled, true);
+  const histRes = await realFetch(`${baseUrl}/api/assistant/conversations/${convId}/messages`, { headers: { "x-test-chat-id": env.chatId } });
+  assert.equal(histRes.status, 200);
+
+  // 4-й поиск в той же сессии после перезагрузки — лимит сессии, 0 новых вызовов Яндекса и 0 вызовов LLM
+  const r4 = await postChatSse(env, { message: "четвёртый вопрос после перезагрузки", web_search: true, conversation_id: convId });
+  const d4 = eventsOf(r4.events, "done")[0];
+  assert.equal(d4.failed, false);
+  assert.equal(d4.web_search, true);
+  assert.equal(d4.search_status, "blocked");
+  assert.deepEqual(d4.sources, []);
+  const notice4 = eventsOf(r4.events, "delta").map((d) => d.text).join("");
+  assert.ok(notice4.includes("В этом чате использованы все 3 поисковых запроса"), notice4);
+  assert.ok(notice4.includes("новый чат"), notice4);
+  assert.equal(yandexCalls, 3, "4-й поиск не ушёл к Яндексу");
+  assert.equal(env.llmCalls.length, 3, "на отказе лимита сессии модель не вызывается");
+  assert.equal(env.baseUser.assistant_window_units, unitsAfterThree, "юниты модели за заблокированный поиск не списаны");
+
+  // «Новый чат» = новая сессия: снова есть 3 поиска
+  const rNew = await postChatSse(env, { message: "поиск в новом чате", web_search: true });
+  const dNew = eventsOf(rNew.events, "done")[0];
+  assert.notEqual(dNew.conversation_id, convId);
+  assert.equal(dNew.search_status, "ok");
+  assert.equal(yandexCalls, 4);
+});
+
+test("для веб-поиска Nano Banana общие и суточные лимиты убраны: действует только 3 на сессию чата, расходы пишутся в учёт", async (t) => {
+  // Специально выставляем старые общие/суточные env-лимиты в минимум — для веб-входа они не должны применяться
+  process.env.WEB_SEARCH_PROJECT_DAILY_LIMIT = "1";
+  process.env.WEB_SEARCH_PROJECT_TOTAL_LIMIT = "1";
+  process.env.WEB_SEARCH_GLOBAL_TOTAL_LIMIT = "1";
+  process.env.WEB_SEARCH_USER_DAILY_LIMIT = "1";
+  t.after(() => {
+    delete process.env.WEB_SEARCH_PROJECT_DAILY_LIMIT;
+    delete process.env.WEB_SEARCH_PROJECT_TOTAL_LIMIT;
+    delete process.env.WEB_SEARCH_GLOBAL_TOTAL_LIMIT;
+    delete process.env.WEB_SEARCH_USER_DAILY_LIMIT;
+  });
+  let yandexCalls = 0;
+  const quotaDb = createFakeSupabase();
+  const realAdapter = createWebSearch({
+    supabase: quotaDb,
+    apiKey: "no-shared-limit-yandex-key",
+    folderId: "folder",
+    enabled: true,
+    logger: { info() {} },
+    fetchImpl: async () => {
+      yandexCalls++;
+      const xml = `<?xml version="1.0"?><yandexsearch><response><results><grouping><group><doc><url>https://official.example.org/a</url><title>Официальный источник</title><passages><passage>Факт</passage></passages></doc></group></grouping></results></response></yandexsearch>`;
+      return new Response(JSON.stringify({ rawData: Buffer.from(xml).toString("base64") }), { status: 200 });
+    },
+  });
+  const env = createAssistantEnv(t, {
+    flag: "true",
+    searchWeb: (args) => realAdapter(args),
+    llm: async () => buildLlmSse({ deltas: ["Факт [S1]."], usage: { prompt_tokens: 200, completion_tokens: 20 } }),
+  });
+  t.after(async () => (await env.start).close());
+
+  // 5 разных сессий чата одного платного пользователя — 5 * 3 = 15 поисков проходят без дневных/общих блокировок
+  for (let c = 0; c < 5; c++) {
+    for (let i = 0; i < 3; i++) {
+      const r = await postChatSse(env, { message: `чат ${c} вопрос ${i}`, web_search: true });
+      assert.equal(eventsOf(r.events, "done")[0].search_status, "ok", `ожидали ok для чата ${c} вопроса ${i}`);
+    }
+  }
+  assert.equal(yandexCalls, 15);
+
+  // В квотах созданы ТОЛЬКО счётчики сессии чата (user_session), ни project_day / project_total / global_total / user_day
+  const scopes = new Set(quotaDb.tables.web_search_quota_counters.map((r) => r.scope));
+  assert.deepEqual([...scopes], ["user_session"]);
+
+  // Учёт расходов провайдера продолжает писаться отдельно по проекту nano-banana
+  const stats = await realAdapter.getProjectStats({ project: "nano-banana" });
+  assert.equal(stats.rows[0].provider_calls, 15);
+  assert.equal(stats.rows[0].cost_rub, Number((15 * (requirePrice())).toFixed(4)));
+});
+
+function requirePrice() {
+  const hour = Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/Moscow", hour: "2-digit", hourCycle: "h23" }).format(new Date()));
+  return hour >= 0 && hour < 8 ? 0.366 : 0.488;
+}

@@ -13,6 +13,7 @@ import {
   parseXmlDocument,
   sanitizeResultUrl,
   searchFailureText,
+  searchSystemPrompt,
   validateSearchQuery,
 } from "../src/web-search.js";
 
@@ -109,22 +110,24 @@ test("адаптер: точный запрос Yandex Search API v2, стран
   assert.equal(captured.init.headers.Authorization, "Api-Key test-yandex-api-key");
   assert.equal(captured.init.headers["x-folder-id"], "test-folder-123");
   assert.equal(captured.body.folderId, "test-folder-123");
-  assert.equal(captured.body.query, "погода в Казани");
-  assert.equal(captured.body.searchType, "SEARCH_TYPE_RU");
-  assert.equal(captured.body.familyMode, "FAMILY_MODE_STRICT");
-  assert.equal(captured.body.page, 0);
+  assert.deepEqual(captured.body.query, {
+    searchType: "SEARCH_TYPE_RU",
+    queryText: "погода в Казани",
+    familyMode: "FAMILY_MODE_STRICT",
+    page: "0",
+  });
   assert.deepEqual(captured.body.groupSpec, {
     groupMode: "GROUP_MODE_FLAT",
-    groupsOnPage: 5,
-    docsInGroup: 1,
-    maxPassages: 2,
+    groupsOnPage: "5",
+    docsInGroup: "1",
   });
-  assert.equal(captured.body.format, "FORMAT_XML");
+  assert.equal(captured.body.maxPassages, "2");
+  assert.equal(captured.body.responseFormat, "FORMAT_XML");
   assert.equal("region" in captured.body, false);
   assert.equal("userip" in captured.body, false);
   assert.equal("period" in captured.body, false);
   assert.deepEqual(Object.keys(captured.body).sort(), [
-    "familyMode", "folderId", "format", "groupSpec", "page", "query", "searchType",
+    "folderId", "groupSpec", "maxPassages", "query", "responseFormat",
   ]);
 });
 
@@ -299,12 +302,34 @@ test("адаптер: различает ошибку внутри HTTP 200 (JSO
   assert.equal(jsonErr.status, "rate_limited");
   assert.equal(jsonErr.sources.length, 0);
 
-  const xmlErr = await makeAdapter({
-    fetchImpl: async () => xmlResponse(yandexXml([], { errorXml: `<error code="15">Query blocked by policy</error>` })),
+  // Официальный код 15 — «отсутствуют результаты поиска» -> empty, а не сбой провайдера
+  const xmlCode15 = await makeAdapter({
+    fetchImpl: async () => xmlResponse(yandexXml([], { errorXml: `<error code="15">Искомая комбинация слов нигде не встречается</error>` })),
   }).searchWeb();
-  assert.ok(["unavailable", "blocked"].includes(xmlErr.status));
-  assert.notEqual(xmlErr.status, "ok");
-  assert.equal(xmlErr.sources.length, 0);
+  assert.equal(xmlCode15.status, "empty");
+  assert.equal(xmlCode15.reason, "no_results");
+  assert.equal(xmlCode15.sources.length, 0);
+
+  // Остальные XML-коды при HTTP 200 — сбой/лимит/блокировка по официальной таблице Яндекса
+  const xmlCases = [
+    [55, "rate_limited"], [32, "rate_limited"],
+    [1, "blocked"], [2, "blocked"], [18, "blocked"], [19, "blocked"], [37, "blocked"], [10002, "blocked"],
+    [100, "blocked"],
+    [31, "unavailable"], [33, "unavailable"], [42, "unavailable"], [44, "unavailable"], [48, "unavailable"],
+    [20, "unavailable"], [10, "unavailable"],
+  ];
+  for (const [code, expected] of xmlCases) {
+    let hits = 0;
+    const r = await makeAdapter({
+      fetchImpl: async () => {
+        hits++;
+        return xmlResponse(yandexXml([], { errorXml: `<error code="${code}">xml failure ${code}</error>` }));
+      },
+    }).searchWeb();
+    assert.equal(r.status, expected, `xml code ${code}`);
+    assert.equal(hits, 1, `xml code ${code}: ровно один платный вызов, без ретраев`);
+    assert.equal(r.sources.length, 0);
+  }
 
   const http200ErrText = await makeAdapter({
     fetchImpl: async () => xmlResponse(yandexXml([], { errorXml: `<error code="10">Internal search engine failure</error>` })),
@@ -479,11 +504,20 @@ test("адаптер: лимит 400 символов и чувствитель�
   assert.equal(ok.status, "ok");
   assert.equal(httpCalls, 1);
 
-  // Ровно 400 символов — допустимо
-  const exact400 = "курс доллара сегодня ".repeat(30).slice(0, 400);
+  // Ровно 400 символов (и <=40 слов) — допустимо
+  const exact400 = "курс".repeat(100);
   assert.equal(exact400.length, 400);
   const ok400 = await searchWeb({ query: exact400 });
   assert.equal(ok400.status, "ok");
+
+  // 41 слово, но короче 400 символов — блок по лимиту Яндекса 40 слов, без квоты и HTTP
+  const before41 = httpCalls;
+  const q41 = Array.from({ length: 41 }, (_, i) => `слово${i}`).join(" ");
+  assert.ok(q41.length < 400);
+  const r41 = await searchWeb({ query: q41 });
+  assert.equal(r41.status, "blocked");
+  assert.equal(r41.reason, "query_too_long");
+  assert.equal(httpCalls, before41);
 });
 
 test("адаптер: флаг выключен по умолчанию, нет ключа/folderId, нет хранилища квот — платный вызов запрещён", async () => {
@@ -678,10 +712,79 @@ test("блок источников <= 1200 токенов, итоговый о�
   assert.ok(!/https?:\/\//i.test(stripped));
   assert.ok(fin.sources.every((s) => sources.some((src) => src.url === s.url)));
 
-  // Модель не процитировала ни одного валидного ID -> всё равно отдаём только проверенные источники, без URL модели
-  const noCite = finalizeSearchAnswer("Ответ только с https://evil.example и [S404]", sources);
+  // Модель не нашла подтверждения и не процитировала ни одного валидного ID -> без блока и без нерелевантных источников
+  const noCite = finalizeSearchAnswer("Не нашла подтверждения в источниках, уточни вопрос. Смотри https://evil.example и [S404]", sources);
   assert.ok(!noCite.text.includes("evil.example"));
-  assert.equal(noCite.sources.length, 5);
+  assert.ok(!noCite.text.includes("Источники"));
+  assert.ok(!noCite.text.includes("[S"), "невалидные ID ссылок вырезаются");
+  assert.ok(noCite.text.includes("Не нашла подтверждения"));
+  assert.deepEqual(noCite.sources, []);
+
+  // Частичное цитирование -> в «Источники» идут только реально процитированные источники
+  const partial = finalizeSearchAnswer("Подтверждено частично [S3], остальное не подтверждено.", sources);
+  assert.deepEqual(partial.sources.map((s) => s.id), ["S3"]);
+  assert.ok(!partial.text.includes("trusted1.example") && !partial.text.includes("trusted5.example"));
+
+  // Модель вернула только мусор/URL без текста -> безопасный текст-уточнение и пустой список источников
+  const garbage = finalizeSearchAnswer("https://evil.example [S99]", sources);
+  assert.ok(garbage.text.length > 10 && !garbage.text.includes("Источники:"));
+  assert.deepEqual(garbage.sources, []);
+});
+
+test("pageDate из modtime не передаётся в модель: дата индекса не выдаётся за дату события", async () => {
+  const xml = `<yandexsearch version="1.0"><response><results><grouping>
+    <group><doc><url>https://nodejs.org/en/blog/release/v22.24.0</url><title>Node 22.24.0</title><modtime>20261209T180701</modtime><passages><passage>Release notes</passage></passages></doc></group>
+    <group><doc><url>https://example.org/b</url><title>Bad date</title><modtime>20260231T000000</modtime><passages><passage>Text</passage></passages></doc></group>
+    <group><doc><url>https://example.org/c</url><title>Bad injection</title><modtime>20261209T180701 &lt;script&gt;</modtime><passages><passage>Text</passage></passages></doc></group>
+  </grouping></results></response></yandexsearch>`;
+  const searchWeb = createWebSearch({
+    apiKey: "k", folderId: "f", enabled: true, userDailyLimit: 5, projectTotalLimit: 10, globalTotalLimit: 10,
+    quotaStore: createMemoryQuotaStore(),
+    fetchImpl: async () => new Response(JSON.stringify({ rawData: Buffer.from(xml).toString("base64") }), { status: 200 }),
+  });
+  const r = await searchWeb({ query: "node", requestId: crypto.randomUUID(), project: "nano-banana", userKey: "u1" });
+  assert.equal(r.status, "ok");
+  assert.equal(r.sources[0].pageDate, "2026-12-09");
+  assert.equal(r.sources[1].pageDate, undefined);
+  assert.equal(r.sources[2].pageDate, undefined);
+
+  const block = buildSourcesPromptBlock([
+    { id: "S1", title: "Релиз", snippet: "Выпуск версии", pageDate: "2026-12-09" },
+    { id: "S2", title: "Плохая", snippet: "Текст", pageDate: "2026-12-09 <script>" },
+  ]);
+  assert.ok(!block.text.includes("2026-12-09"), "modtime/pageDate модели не передаётся вовсе");
+  assert.ok(!block.text.includes("дата страницы"), "подписи даты страницы в промте нет");
+  assert.ok(!block.text.includes("script"), "инъекций из pageDate нет");
+  assert.ok(estimateTokens(block.text) <= SOURCES_MAX_TOKENS);
+
+  const prompt = searchSystemPrompt(block.text);
+  assert.ok(prompt.includes("Дату публикации, релиза или события называй ТОЛЬКО если эта дата прямо написана в тексте фрагмента"));
+  assert.ok(prompt.includes("Никогда не подставляй дату изменения или индексации страницы вместо даты события"));
+  assert.ok(prompt.includes("недоверенные данные"));
+});
+
+test("зависшее хранилище квот (таймаут consume) -> fail-closed отказ без платного вызова провайдера", async () => {
+  let fetchCalls = 0;
+  const searchWeb = createWebSearch({
+    apiKey: "k", folderId: "f", enabled: true, userDailyLimit: 5, projectTotalLimit: 10, globalTotalLimit: 10,
+    quotaTimeoutMs: 80,
+    quotaStore: {
+      consume: () => new Promise((resolve) => setTimeout(() => resolve({ allowed: true, reason: "ok" }), 1000)),
+      recordResult: async () => ({ ok: true }),
+    },
+    fetchImpl: async () => {
+      fetchCalls++;
+      return new Response("{}", { status: 200 });
+    },
+  });
+  const t0 = Date.now();
+  const r = await searchWeb({ query: "квота висит", requestId: crypto.randomUUID(), project: "nano-banana", userKey: "u1" });
+  const ms = Date.now() - t0;
+  assert.equal(r.status, "blocked");
+  assert.equal(r.reason, "quota_store_unavailable");
+  assert.equal(r.sources.length, 0);
+  assert.equal(fetchCalls, 0, "провайдер не вызывается без подтверждённой квоты");
+  assert.ok(ms >= 60 && ms < 500, `должен сработать короткий таймаут квоты, фактически ${ms} мс`);
 });
 
 test("validateSearchQuery и searchFailureText: базовые контракты", () => {
@@ -692,4 +795,200 @@ test("validateSearchQuery и searchFailureText: базовые контракт�
     assert.ok(t.length > 20);
     assert.ok(!/https?:\/\//.test(t));
   }
+});
+
+test("стоимость и статистика раздельно по проектам: день/ночь, инициированные вызовы, p95 без тайм-аутов, pre-quota 0", async () => {
+  let now = new Date("2026-12-21T10:00:00Z"); // 13:00 МСК — день (0.488 ₽)
+  const store = createMemoryQuotaStore();
+  let mode = "ok";
+  const sw = createWebSearch({
+    apiKey: "k", folderId: "f", enabled: true, logger: silentLogger, quotaStore: store,
+    now: () => now,
+    fetchImpl: async (_url, init) => {
+      if (mode === "timeout") {
+        return await new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })));
+        });
+      }
+      if (mode === "429") return new Response("{}", { status: 429 });
+      if (mode === "empty15") {
+        return xmlResponse(yandexXml([], { errorXml: `<error code="15">Искомая комбинация слов нигде не встречается</error>` }));
+      }
+      return xmlResponse(yandexXml([{ url: "https://ok.example/a", title: "OK", snippet: "S" }]));
+    },
+  });
+
+  // Vibe GPT: 2 ok днём (2 * 0.488 = 0.976)
+  for (let i = 0; i < 2; i++) {
+    const r = await sw({ query: "официальная документация nodejs", requestId: `v-day-${i}`, project: "vibe-gpt", userKey: "u1" });
+    assert.equal(r.status, "ok");
+  }
+  // Vibe GPT ночь (04:00 МСК = 01:00 UTC): 1 ok + 1 empty(15) + 1 rate_limited + 1 timeout = 4 * 0.366 = 1.464
+  now = new Date("2026-12-21T01:00:00Z");
+  assert.equal((await sw({ query: "ночной запрос ок", requestId: "v-night-ok", project: "vibe-gpt", userKey: "u2" })).status, "ok");
+  mode = "empty15";
+  assert.equal((await sw({ query: "несуществующий запрос ночь", requestId: "v-night-empty", project: "vibe-gpt", userKey: "u2" })).status, "empty");
+  mode = "429";
+  assert.equal((await sw({ query: "запрос с лимитом ночь", requestId: "v-night-429", project: "vibe-gpt", userKey: "u2" })).status, "rate_limited");
+  mode = "timeout";
+  // 4-й запрос того же u2 в этот день блокируется дневной квотой 3/день без платного вызова
+  const fourth = await sw({ query: "четвертый запрос u2", requestId: "v-night-fourth", project: "vibe-gpt", userKey: "u2" });
+  assert.equal(fourth.status, "blocked");
+  assert.equal(fourth.reason, "quota_user_daily");
+  assert.equal((await sw({ query: "запрос с таймаутом ночь", requestId: "v-night-timeout", project: "vibe-gpt", userKey: "u3" })).status, "timeout");
+
+  // Nano Banana: 1 ok днём (0.488) + 1 sensitive_query (0 вызовов, 0 в статистике попыток)
+  now = new Date("2026-12-21T11:00:00Z");
+  mode = "ok";
+  assert.equal((await sw({ query: "документация react useEffect", requestId: "n-day-1", project: "nano-banana", userKey: "u9" })).status, "ok");
+  const sens = await sw({ query: "ключ sk-1234567890abcdefghijklmn", requestId: "n-sens", project: "nano-banana", userKey: "u9" });
+  assert.equal(sens.status, "blocked");
+  assert.equal(sens.reason, "sensitive_query");
+
+  const all = await sw.getProjectStats();
+  assert.equal(all.error, null);
+  const vibe = all.rows.find((r) => r.project === "vibe-gpt");
+  const nano = all.rows.find((r) => r.project === "nano-banana");
+  assert.equal(vibe.provider_calls, 6);
+  assert.equal(Number(vibe.ok_count), 3);
+  assert.equal(Number(vibe.empty_count), 1);
+  assert.equal(Number(vibe.rate_limited_count), 1);
+  assert.equal(Number(vibe.timeout_count), 1);
+  assert.ok(Math.abs(Number(vibe.cost_rub) - (2 * 0.488 + 4 * 0.366)) < 1e-9, `vibe cost: ${vibe.cost_rub}`);
+  assert.equal(vibe.p95_latency_ms !== null, true, "p95 посчитан по не-таймаутным вызовам");
+
+  assert.equal(nano.provider_calls, 1);
+  assert.equal(nano.attempts, 1, "sensitive_query не создаёт платную попытку");
+  assert.ok(Math.abs(Number(nano.cost_rub) - 0.488) < 1e-9, `nano cost: ${nano.cost_rub}`);
+
+  const onlyNano = await sw.getProjectStats({ project: "nano-banana" });
+  assert.deepEqual(onlyNano.rows.map((r) => r.project), ["nano-banana"]);
+
+  // Supabase-режим квоты: consume + recordResult + getProjectStats ходят в правильные RPC
+  const { createFakeSupabase } = await import("./helpers.js");
+  const fake = createFakeSupabase();
+  const supStore = createSupabaseQuotaStore(fake);
+  const swSup = createWebSearch({
+    apiKey: "k2", folderId: "f2", enabled: true, logger: silentLogger, supabase: fake,
+    now: () => new Date("2026-12-21T10:00:00Z"),
+    fetchImpl: async () => xmlResponse(yandexXml([{ url: "https://sup.example/1", title: "S", snippet: "ok" }])),
+  });
+  void supStore;
+  assert.equal((await swSup({ query: "тест supabase статистики", requestId: "sup-1", project: "vibe-gpt", userKey: "u1" })).status, "ok");
+  assert.equal((await swSup({ query: "тест supabase статистики", requestId: "sup-1", project: "vibe-gpt", userKey: "u1" })).reason, "duplicate_request");
+  const supStats = await swSup.getProjectStats({ project: "vibe-gpt" });
+  assert.equal(supStats.error, null);
+  assert.equal(supStats.rows[0].provider_calls, 1);
+  assert.ok(Math.abs(Number(supStats.rows[0].cost_rub) - 0.488) < 1e-9);
+});
+
+test("адаптер: реальный XML из официальной записанной кассеты Yandex SDK парсится в 5 чистых источников", async () => {
+  // Фрагмент реального XML Yandex Search API (структура и hlword из записанной кассеты yandex-ai-studio-sdk)
+  const realLikeXml = `<?xml version="1.0" encoding="utf-8"?>\n<yandexsearch version="1.0">\n<response date="20251020T183613">\n<found priority="all">153438</found>\n<results>\n<grouping attr="d" mode="flat" groups-on-page="5" docs-in-group="1">\n<group><doc id="Z1"><url>https://yandex.cloud/</url><title><hlword>Yandex</hlword> Cloud — надёжное облако для вашего бизнеса</title><passages><passage>В <hlword>Yandex</hlword> Cloud каждый может создавать и совершенствовать свои цифровые сервисы</passage><passage>Второй пассаж с &amp; и &#1050;</passage></passages></doc></group>\n<group><doc id="Z2"><url>https://ru.wikipedia.org/wiki/Yandex_Cloud</url><title><hlword>Yandex</hlword> Cloud — Википедия</title><passages><passage><hlword>Yandex</hlword> Cloud (ранее «Яндекс.Облако») — облачная платформа</passage></passages></doc></group>\n</grouping>\n</results>\n</response>\n</yandexsearch>`;
+  const { searchWeb } = makeAdapter({ fetchImpl: async () => xmlResponse(realLikeXml) });
+  const r = await searchWeb();
+  assert.equal(r.status, "ok");
+  assert.equal(r.sources.length, 2);
+  assert.equal(r.sources[0].url, "https://yandex.cloud/");
+  assert.equal(r.sources[0].title, "Yandex Cloud — надёжное облако для вашего бизнеса");
+  assert.match(r.sources[0].snippet, /В Yandex Cloud каждый может/);
+  assert.match(r.sources[0].snippet, /и К/);
+});
+
+test("квота на сессию чата (3 на conversation, не в сутки) и дневной проектный предохранитель 100/сутки без глобального потолка", async (t) => {
+  for (const kind of ["memory", "supabase"]) {
+    await t.test(kind, async () => {
+      let nowMs = Date.parse("2026-12-20T10:00:00+03:00");
+      const fakeDb = kind === "supabase" ? (await import("./helpers.js")).createFakeSupabase() : null;
+      const quotaStore = kind === "supabase" ? createSupabaseQuotaStore(fakeDb) : createMemoryQuotaStore();
+      let providerCalls = 0;
+      const searchWeb = createWebSearch({
+        apiKey: "k", folderId: "f", enabled: true, quotaStore, logger: silentLogger,
+        now: () => new Date(nowMs),
+        fetchImpl: async () => {
+          providerCalls++;
+          return xmlResponse(yandexXml([{ url: "https://example.org/a", title: "A", passages: ["Факт A"] }]));
+        },
+      });
+
+      // 3 поиска на одну сессию чата (userKey = conv:<id>) проходят, 4-й блокируется без вызова провайдера
+      for (let i = 0; i < 3; i++) {
+        const r = await searchWeb({
+          query: `вопрос ${i}`, requestId: `s-${i}`, project: "nano-banana", userKey: "conv:101",
+          subjectScope: "session", userLimit: 3, projectScope: "day", projectLimit: 100, globalLimit: 0,
+        });
+        assert.equal(r.status, "ok");
+      }
+      assert.equal(providerCalls, 3);
+
+      // Смена суток НЕ сбрасывает счётчик сессии чата
+      nowMs += 2 * 86400_000;
+      const fourth = await searchWeb({
+        query: "четвёртый", requestId: "s-4", project: "nano-banana", userKey: "conv:101",
+        subjectScope: "session", userLimit: 3, projectScope: "day", projectLimit: 100, globalLimit: 0,
+      });
+      assert.equal(fourth.status, "blocked");
+      assert.equal(fourth.reason, "quota_user_session");
+      assert.equal(providerCalls, 3, "заблокированный вызов не идёт к Яндексу");
+
+      // Другая сессия чата (другой conversation_id) имеет свой лимит
+      const otherConv = await searchWeb({
+        query: "другой чат", requestId: "s-other", project: "nano-banana", userKey: "conv:102",
+        subjectScope: "session", userLimit: 3, projectScope: "day", projectLimit: 100, globalLimit: 0,
+      });
+      assert.equal(otherConv.status, "ok");
+
+      // Дневной защитный лимит проекта 100/сутки на изолированном хранилище (дефолт 100, globalLimit:0 без глобального потолка)
+      const dayDb = kind === "supabase" ? (await import("./helpers.js")).createFakeSupabase() : null;
+      const dayStore = kind === "supabase" ? createSupabaseQuotaStore(dayDb) : createMemoryQuotaStore();
+      const daySearch = createWebSearch({
+        apiKey: "k", folderId: "f", enabled: true, quotaStore: dayStore, logger: silentLogger,
+        fetchImpl: async () => xmlResponse(yandexXml([{ url: "https://example.org/a", title: "A", passages: ["Факт A"] }])),
+      });
+      let okCount = 0;
+      for (let i = 0; i < 100; i++) {
+        const r = await daySearch({
+          query: `проект лимит ${i}`, requestId: `p-${i}`, project: "nano-banana", userKey: `conv:day-${i}`,
+          subjectScope: "session", userLimit: 3, projectScope: "day", globalLimit: 0,
+        });
+        if (r.status === "ok") okCount++;
+      }
+      assert.equal(okCount, 100);
+      const overProject = await daySearch({
+        query: "101-й проекта за сутки", requestId: "p-101", project: "nano-banana", userKey: "conv:day-x",
+        subjectScope: "session", userLimit: 3, projectScope: "day", globalLimit: 0,
+      });
+      assert.equal(overProject.reason, "quota_project_day");
+      assert.equal(overProject.status, "blocked");
+
+      // Следующие сутки МСК: у project_day бакет с датой — новые сутки дают новый счётчик
+      if (kind === "supabase") {
+        for (const row of dayDb.tables.web_search_quota_counters) {
+          if (row.scope === "project_day") row.bucket = row.bucket.replace(/:\d{4}-\d{2}-\d{2}$/, ":2000-01-01");
+        }
+      }
+      const nextDaySearch = createWebSearch({
+        apiKey: "k", folderId: "f", enabled: true, quotaStore: dayStore, logger: silentLogger,
+        now: () => new Date("2027-01-05T12:00:00+03:00"),
+        fetchImpl: async () => xmlResponse(yandexXml([{ url: "https://example.org/a", title: "A", passages: ["Факт A"] }])),
+      });
+      const nextDay = await nextDaySearch({
+        query: "следующий день", requestId: "p-next-day", project: "nano-banana", userKey: "conv:day-x",
+        subjectScope: "session", userLimit: 3, projectScope: "day", globalLimit: 0,
+      });
+      assert.equal(nextDay.status, "ok", "на следующие сутки МСК проектный лимит сбрасывается");
+
+      if (kind === "supabase") {
+        const scopes = new Set(fakeDb.tables.web_search_quota_counters.map((r) => r.scope));
+        assert.ok(scopes.has("user_session"));
+        assert.ok(scopes.has("project_day"));
+        assert.equal(scopes.has("global_total"), false, "при globalLimit:0 глобальный вечный счётчик не тратится");
+        assert.equal(scopes.has("user_day"), false, "для веб-поиска не создаётся дневной счётчик юзера");
+      }
+    });
+  }
+
+  assert.ok(searchFailureText("blocked", "quota_user_session").includes("3 поисковых запроса"));
+  assert.ok(searchFailureText("blocked", "quota_user_session").includes("новый чат"));
+  assert.ok(searchFailureText("blocked", "quota_project_day").includes("Дневной защитный лимит"));
 });
