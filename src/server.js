@@ -1594,16 +1594,11 @@ app.get("/api/promo/active", async (_req, res) => {
 
 /**
  * Новость для модалки на сайте: последняя активная строка из `news`.
- * Публикует её scripts/publish_news.py. Кешируем на минуту — дёргается на каждой странице.
+ * Публикует её scripts/publish_news.py.
  */
 const NEWS_TABLE = "news";
-const NEWS_CACHE_MS = 60 * 1000;
-let newsCache = { at: 0, news: null };
-const newsImageCache = new Map();
 
 async function getActiveNews() {
-  if (Date.now() - newsCache.at < NEWS_CACHE_MS) return newsCache.news;
-
   const { data, error } = await supabase
     .from(NEWS_TABLE)
     .select("id, link")
@@ -1613,11 +1608,11 @@ async function getActiveNews() {
     .maybeSingle();
 
   if (error) throw error;
-  newsCache = { at: Date.now(), news: data || null };
-  return newsCache.news;
+  return data || null;
 }
 
 app.get("/api/news/active", async (_req, res) => {
+  res.set("Cache-Control", "no-store");
   try {
     if (!supabase) return res.json({ news: null });
 
@@ -1628,7 +1623,7 @@ app.get("/api/news/active", async (_req, res) => {
       news: {
         id: news.id,
         link: news.link,
-        image: `/api/news/${news.id}/image`,
+        image: `/api/news/${news.id}/image?v=2`,
       },
     });
   } catch (error) {
@@ -1637,37 +1632,25 @@ app.get("/api/news/active", async (_req, res) => {
   }
 });
 
-/** Скрин новости. У каждой новости свой id, поэтому кешируем навсегда. */
 app.get("/api/news/:id/image", async (req, res) => {
+  res.set("Cache-Control", "no-store");
   try {
     const id = Number(req.params.id);
     if (!supabase || !Number.isInteger(id) || id <= 0) {
       return res.status(404).end();
     }
 
-    let image = newsImageCache.get(id);
-    if (!image) {
-      const { data, error } = await supabase
-        .from(NEWS_TABLE)
-        .select("image_base64, image_type")
-        .eq("id", id)
-        .maybeSingle();
+    const { data, error } = await supabase
+      .from(NEWS_TABLE)
+      .select("image_base64, image_type")
+      .eq("id", id)
+      .maybeSingle();
 
-      if (error) throw error;
-      if (!data?.image_base64) return res.status(404).end();
+    if (error) throw error;
+    if (!data?.image_base64) return res.status(404).end();
 
-      image = {
-        type: data.image_type || "image/jpeg",
-        body: Buffer.from(data.image_base64, "base64"),
-      };
-      // Держим в памяти только пару последних скринов.
-      if (newsImageCache.size >= 3) newsImageCache.clear();
-      newsImageCache.set(id, image);
-    }
-
-    res.set("Content-Type", image.type);
-    res.set("Cache-Control", "public, max-age=31536000, immutable");
-    return res.send(image.body);
+    res.set("Content-Type", data.image_type || "image/jpeg");
+    return res.send(Buffer.from(data.image_base64, "base64"));
   } catch (error) {
     console.error("news/image error", error);
     return res.status(500).end();
